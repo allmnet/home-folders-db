@@ -457,6 +457,8 @@ def main():
                  (km["cleanup_action"] if km and km["cleanup_action"] else "review"),
                  ts, ts, run_id))
             fid = cur.fetchone()[0]
+            # 이전 스캔의 자동 링크는 낡을 수 있으므로 전부 지우고 이번 스캔 증거로 다시 만든다 (curated도 재적용됨)
+            conn.execute("DELETE FROM folder_programs WHERE folder_id=?", (fid,))
 
             folder_low = path_str.lower()
             folder_norm = norm(top.name)
@@ -487,7 +489,8 @@ def main():
                         pid = ensure_program(conn, pname, source="process_path", ts=ts)
                         if pid:
                             prog_ids.setdefault(pid, {"name": pname})
-                            conf = 60 if pname.lower() in GENERIC_RUNTIME else 90
+                            # 캐시 아래에서 실행 중인 프로세스(uv tool 환경 등)는 폴더 소유자가 아니다
+                            conf = 50 if ("\\cache\\" in exe.lower() or pname.lower() in GENERIC_RUNTIME) else 90
                             link(conn, fid, pid, conf, "process_path", f"running exe={exe}", ts)
                             linked_names.append(pname)
 

@@ -185,7 +185,7 @@ def _program_existence(conn):
         an = _alias_norm(r["name"])
         if not an:
             continue
-        is_registry = r["source"] == "registry_uninstall" and (not latest_seen or r["id"] in latest_seen)
+        is_registry = r["source"] in ("registry_uninstall", "vscode_extension") and (not latest_seen or r["id"] in latest_seen)
         install_ok = bool(r["install_location"]) and Path(r["install_location"]).exists()
         if is_registry:
             registry_norms.add(an)
@@ -328,6 +328,85 @@ def orphan_candidates(conn, min_size_mb=0):
         })
     out.sort(key=lambda d: d["size_bytes"], reverse=True)
     return rows_to_dicts(out)
+
+
+def folder_history(conn, folder_id=None, text=None):
+    """한 폴더의 존재 이력: 어느 스캔에 있었고, 삭제됐다면 마지막/처음 없는 시점을 구간으로 반환.
+
+    folder_seen_runs 스냅샷이 있는 스캔부터 정확히 추적된다. 그 이전 구간은
+    folders.last_seen_at 과 폴더-프로그램 링크 스냅샷으로 보완한다.
+    """
+    if folder_id is None:
+        row = conn.execute("SELECT * FROM folders WHERE lower(path)=lower(?)", (text,)).fetchone()
+        if row is None:
+            row = conn.execute("SELECT * FROM folders WHERE name=? ORDER BY size_bytes DESC LIMIT 1", (text,)).fetchone()
+        if row is None:
+            row = conn.execute("SELECT * FROM folders WHERE path LIKE ? ORDER BY length(path) LIMIT 1",
+                               (f"%{text}%",)).fetchone()
+        if row is None:
+            return {"error": "folder not found"}
+        folder_id = row["id"]
+    else:
+        row = conn.execute("SELECT * FROM folders WHERE id=?", (folder_id,)).fetchone()
+        if row is None:
+            return {"error": "folder not found"}
+
+    done_runs = conn.execute(
+        "SELECT id, started_at FROM scan_runs WHERE status='done' ORDER BY id").fetchall()
+    done_ids = {r["id"]: r["started_at"] for r in done_runs}
+    try:
+        seen_runs = [r["scan_run_id"] for r in conn.execute(
+            "SELECT scan_run_id FROM folder_seen_runs WHERE folder_id=? ORDER BY scan_run_id", (folder_id,))]
+    except sqlite3.Error:
+        seen_runs = []
+    link_runs = []
+    try:
+        link_runs = [r["scan_run_id"] for r in conn.execute(
+            "SELECT DISTINCT scan_run_id FROM folder_program_seen_runs WHERE folder_id=? ORDER BY scan_run_id",
+            (folder_id,))]
+    except sqlite3.Error:
+        pass
+    # folder_seen_runs가 있는 시대(era)부터는 그 스냅샷이 존재의 진실 기준이다.
+    # 그 이전 시대의 링크 스냅샷은 삭제된 폴더의 낡은 링크가 섞일 수 있어
+    # folders.last_seen_at(=마지막으로 직접 확인된 스캔 시작시각) 이전 것만 인정한다.
+    try:
+        era_start = conn.execute("SELECT min(scan_run_id) FROM folder_seen_runs").fetchone()[0]
+    except sqlite3.Error:
+        era_start = None
+    present = set(seen_runs)
+    for rid in link_runs:
+        if era_start is not None and rid >= era_start:
+            continue
+        started = done_ids.get(rid)
+        if started is not None and row["last_seen_at"] and started <= row["last_seen_at"]:
+            present.add(rid)
+        elif not era_start:
+            present.add(rid)
+    present_runs = sorted(present)
+    last_present_run = max(present_runs) if present_runs else None
+    first_missing_run = None
+    if last_present_run is not None:
+        for rid in sorted(done_ids):
+            if rid > last_present_run and rid not in present_runs:
+                first_missing_run = rid
+                break
+    deleted_between = None
+    if not row["is_present"] and last_present_run is not None and first_missing_run is not None:
+        deleted_between = [done_ids.get(last_present_run) or row["last_seen_at"], done_ids.get(first_missing_run)]
+    elif not row["is_present"]:
+        deleted_between = [row["last_seen_at"], None]
+    return {
+        "folder_id": folder_id, "path": row["path"], "name": row["name"],
+        "is_present": bool(row["is_present"]),
+        "first_seen_at": row["first_seen_at"], "last_seen_at": row["last_seen_at"],
+        "present_in_runs": [{"scan_run_id": rid, "started_at": done_ids.get(rid)} for rid in present_runs],
+        "last_present_run": last_present_run,
+        "first_missing_run": first_missing_run,
+        "deleted_between": deleted_between,
+        "status_kr": "존재 중" if row["is_present"] else "삭제됨 (스캔에서 없음)",
+        "notes": rows_to_dicts(conn.execute(
+            "SELECT note, source, created_at FROM folder_notes WHERE folder_id=? ORDER BY id", (folder_id,))),
+    }
 
 
 def add_note(conn, folder_id, note, source="ai"):

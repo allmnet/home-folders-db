@@ -45,6 +45,7 @@ python query.py stale                 # 오래되고 크고 미연결된 폴더
 python query.py program "Visual Studio Code"
 python query.py orphans       # 프로그램은 사라졌는데 폴더만 남은 삭제 후보
 python query.py removed       # 이전 스캔에 있다가 사라진 프로그램 (= 삭제한 프로그램)
+python query.py history vexp  # 폴더가 마지막으로 있던 스캔과 처음 없어진 스캔 사이 구간
 ```
 
 ## MCP server
@@ -80,14 +81,14 @@ OpenCode (`opencode.json`) 예시:
 | 테이블 | 역할 |
 |---|---|
 | `programs` | 설치 프로그램 (레지스트리 + exe 버전정보로 보완) |
-| `folders` | 스캔 대상 1단계 폴더: path, 용량, 파일수, 최신수정, 종류(`folder_kind`), 정리 권고(`cleanup_action`) |
+| `folders` | 스캔 대상 폴더: Home/AppData 1단계 + Home 프로젝트 하위 재생성 가능 디렉터리(`root_type=home_subdir`, 예: `node_modules`, `.venv`, `target`) — path, 용량, 파일수, 최신수정, 종류, 정리 권고 |
 | `executables` | 폴더 안 exe의 ProductName/CompanyName — 폴더 정체 판별의 핵심 증거 |
 | `folder_programs` | 폴더↔프로그램 연결. `confidence` + `match_type` + `evidence` 필수 |
 | `known_mappings` | 큐레이션 지식. 재스캔해도 유지됨 |
 | `folder_notes` | 폴더별 조사 메모 (MCP `add_folder_note`) |
 | `tistory_posts` | (선택) 블로그 글과의 연결 기록 |
 | `folder_search` | FTS5 통합검색 (폴더명/경로/프로그램/메모) |
-| `program_seen_runs` / `folder_program_seen_runs` | 스캔 스냅샷 이력 — 프로그램 삭제 감지용 |
+| `program_seen_runs` / `folder_program_seen_runs` / `folder_seen_runs` | 스캔 스냅샷 이력 — 프로그램·폴더 삭제 시점 추적용 |
 
 뷰: `v_folder_detail`, `v_unknown_folders`(AppData·dotfolder 중 연결이 약한 폴더),
 `v_largest_folders`, `v_stale_candidates`(180일+ 미수정 · 50MB+ · 미연결),
@@ -105,8 +106,12 @@ OpenCode (`opencode.json`) 예시:
 
 ## 삭제한 프로그램 감지 (orphan detection)
 
-매 전체 스캔마다 "지금 설치된 레지스트리 프로그램"과 "폴더↔프로그램 연결"을
-스냅샷 테이블(`program_seen_runs`, `folder_program_seen_runs`)에 기록한다.
+매 전체 스캔마다 "지금 설치된 프로그램"과 "폴더↔프로그램 연결", "폴더 존재"를
+스냅샷 테이블(`program_seen_runs`, `folder_program_seen_runs`, `folder_seen_runs`)에 기록한다.
+프로그램 스냅샷에는 레지스트리 설치 프로그램뿐 아니라 에디터 확장
+(`.vscode`/`.cursor`/`.windsurf` 의 `extensions`)도 포함되므로,
+VS Code에서 확장을 지운 것도 `removed`로 잡히고 폴더의 삭제 시점은
+`history` 명령으로 "마지막으로 있던 스캔 ~ 처음 없어진 스캔" 구간까지 특정할 수 있다.
 프로그램을 지우고 다시 스캔하면:
 
 - `python query.py removed` — 이전 스냅샷에는 있었지만 최신 스캔에 없는 프로그램,

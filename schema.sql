@@ -134,6 +134,12 @@ CREATE TABLE IF NOT EXISTS folder_program_seen_runs (
     match_type  TEXT,
     PRIMARY KEY (scan_run_id, folder_id, program_id, match_type)
 );
+-- 폴더 존재 스냅샷: '마지막으로 본 스캔'과 '처음 없어진 스캔' 사이 구간으로 삭제 시점을 특정한다
+CREATE TABLE IF NOT EXISTS folder_seen_runs (
+    scan_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+    folder_id   INTEGER NOT NULL REFERENCES folders(id),
+    PRIMARY KEY (scan_run_id, folder_id)
+);
 
 -- ---------------------------------------------------------------- Tistory 연결
 -- 한 행 = 이 DB 의 한 엔트리를 Tistory 글 하나로 발행한 기록

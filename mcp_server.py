@@ -13,6 +13,7 @@
   stale_candidates       오래+크고+미연결 폴더
   orphan_candidates      프로그램은 사라졌는데 폴더만 남은 삭제 후보 (티어+근거)
   removed_programs       이전 스캔에 있다가 사라진 프로그램 = 사용자가 삭제한 프로그램
+  folder_history         폴더 존재 이력: 마지막으로 있던 스캔과 처음 없어진 스캔 사이 구간
   program_folders        프로그램 -> 그 프로그램이 만든 폴더 목록
   search_folders         FTS 통합검색
   add_folder_note        (쓰기) AI가 조사한 내용을 메모로 DB에 남김
@@ -58,8 +59,12 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 30}}}},
     {"name": "orphan_candidates", "description": "연결된 프로그램은 현재 설치돼 있지 않은데 폴더만 남은 삭제 후보. tier(orphan_high|orphan_review)와 한국어 근거, 권장 행동 포함. 삭제는 하지 않는다.",
      "inputSchema": {"type": "object", "properties": {"min_size_mb": {"type": "number", "default": 0}}}},
-    {"name": "removed_programs", "description": "이전 전체 스캔 스냅샷에는 있었지만 최신 스캔에서 사라진 레지스트리 프로그램 = 사용자가 삭제한 프로그램 목록",
+    {"name": "removed_programs", "description": "이전 전체 스캔 스냅샷에는 있었지만 최신 스캔에서 사라진 프로그램(레지스트리 설치 + 에디터 확장) = 사용자가 삭제한 프로그램 목록",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "folder_history", "description": "폴더의 존재 이력: 어느 스캔에 있었는지, 삭제됐다면 마지막으로 있던 스캔과 처음 없어진 스캔 사이의 구간(deleted_between)을 반환",
+     "inputSchema": {"type": "object", "properties": {
+         "folder_id": {"type": "integer"}, "text": {"type": "string", "description": "폴더 경로 또는 이름"}}}},
+
     {"name": "program_folders", "description": "프로그램 이름으로 검색해 그 프로그램이 만든 폴더 목록을 얻는다",
      "inputSchema": {"type": "object", "properties": {
          "program_name": {"type": "string"}}, "required": ["program_name"]}},
@@ -98,6 +103,8 @@ def call_tool(name, args):
             return dq.orphan_candidates(conn, float(args.get("min_size_mb", 0)))
         if name == "removed_programs":
             return dq.removed_programs(conn)
+        if name == "folder_history":
+            return dq.folder_history(conn, folder_id=args.get("folder_id"), text=args.get("text"))
         if name == "program_folders":
             return dq.program_folders(conn, args["program_name"])
         if name == "search_folders":

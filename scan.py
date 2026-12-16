@@ -135,6 +135,47 @@ def registry_programs():
     return progs
 
 
+EDITOR_EXT_ROOTS = [
+    ".vscode/extensions", ".vscode-insiders/extensions", ".vscodium/extensions",
+    ".cursor/extensions", ".windsurf/extensions",
+]
+
+
+def vscode_extensions():
+    """VS Code 계열 에디터 확장 목록 — 레지스트리에 안 잡히는 프로그램의 설치/삭제 추적용."""
+    home = Path(os.environ["USERPROFILE"])
+    out = []
+    seen_dirs = set()
+    for rel in EDITOR_EXT_ROOTS:
+        root = home / rel
+        if not root.is_dir():
+            continue
+        for d in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            if not d.is_dir() or d.name in seen_dirs:
+                continue
+            seen_dirs.add(d.name)
+            name = publisher = version = None
+            pkg = d / "package.json"
+            if pkg.is_file():
+                try:
+                    data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
+                    name = data.get("displayName") or data.get("name")
+                    publisher = data.get("publisher")
+                    version = str(data.get("version") or "") or None
+                except (OSError, json.JSONDecodeError):
+                    pass
+            if not name:
+                base = re.sub(r"-\d+\.\d+.*$", "", d.name)  # publisher.name-version
+                name = base.split(".", 1)[-1] if "." in base else base
+                if "." in base and not publisher:
+                    publisher = base.split(".", 1)[0]
+            if name:
+                out.append({"name": str(name), "publisher": str(publisher) if publisher else None,
+                            "version": version, "install_location": str(d),
+                            "uninstall_string": None, "display_icon": None})
+    return out
+
+
 def running_processes():
     try:
         import psutil
@@ -317,6 +358,59 @@ def classify(name, root_type, linked, newest_mtime, size, sample_files):
     return kind, action
 
 
+# ---------------------------------------------------------------- Home 프로젝트 하위 재생성 디렉터리
+# 이름 -> (연결 런타임 프로그램, 설명). 삭제 대상이 아니라 '재생성 가능' 표시용 규칙.
+REGENERABLE_SUBDIRS = {
+    "node_modules": ("Node.js", "의존성 패키지 — npm/pnpm install로 재생성"),
+    ".venv": ("Python", "가상환경 — 재생성 시 패키지 재설치 필요"),
+    "venv": ("Python", "가상환경 — 재생성 시 패키지 재설치 필요"),
+    "__pycache__": ("Python", "바이트코드 캐시"),
+    ".pytest_cache": ("Python", "pytest 캐시"),
+    ".mypy_cache": ("Python", "mypy 캐시"),
+    ".tox": ("Python", "tox 테스트 환경"),
+    "target": ("Rust", "Cargo 컴파일 산출물 — cargo build로 재생성 (cargo clean 상당)"),
+    ".next": ("Next.js", "프레임워크 캐시/산출물"),
+    ".nuxt": ("Nuxt", "프레임워크 캐시/산출물"),
+    ".svelte-kit": ("SvelteKit", "프레임워크 캐시"),
+    ".dart_tool": ("Flutter", "pub 캐시 — flutter pub get으로 재생성"),
+    "coverage": (None, "커버리지 산출물"),
+    "htmlcov": ("Python", "커버리지 리포트"),
+    ".cache": (None, "프로젝트 로컬 캐시"),
+    "build": (None, "빌드 산출물 (내용 확인 권장)"),
+    "dist": (None, "배포 산출물 (내용 확인 권장)"),
+    "out": (None, "빌드 산출물 (내용 확인 권장)"),
+}
+SUBDIR_MIN_SIZE = 10 * 1024 * 1024
+
+
+def regenerable_subdirs(top: Path):
+    """프로젝트 폴더에서 깊이<=4의 재생성 가능 디렉터리를 찾는다 (발견 시 그 안은 파지 않음)."""
+    out = []
+    for dirpath, dirnames, _fns in os.walk(top, topdown=True, followlinks=False):
+        depth = len(Path(dirpath).relative_to(top).parts)
+        keep = []
+        for dname in dirnames:
+            full = Path(dirpath) / dname
+            try:
+                if os.lstat(full).st_file_attributes & REPARSE:
+                    continue
+            except OSError:
+                continue
+            if dname == ".git":
+                continue
+            low = dname.lower()
+            rule = REGENERABLE_SUBDIRS.get(low)
+            if rule is None and low.startswith(".venv"):
+                rule = ("Python", "가상환경 (.venv*) — 재생성 시 패키지 재설치 필요")
+            if rule and depth + 1 <= 4:
+                out.append((full, rule[0], rule[1]))
+                continue
+            if depth + 1 <= 4:
+                keep.append(dname)
+        dirnames[:] = keep
+    return out
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -386,6 +480,17 @@ def main():
         by_norm_name.setdefault(norm(p["name"]), []).append(pid)
     conn.commit()
     print(f"[registry] programs={len(progs)}", flush=True)
+
+    # 1b) 에디터 확장 (VS Code/Cursor/Windsurf) — 설치/삭제 스냅샷 추적 대상에 포함
+    exts = vscode_extensions()
+    for p in exts:
+        pid = ensure_program(conn, p["name"], publisher=p.get("publisher"), version=p.get("version"),
+                             install_location=p.get("install_location"), source="vscode_extension", ts=ts)
+        if pid:
+            prog_ids[pid] = p
+            by_norm_name.setdefault(norm(p["name"]), []).append(pid)
+    conn.commit()
+    print(f"[extensions] editor extensions={len(exts)}", flush=True)
 
     processes = running_processes()
     print(f"[process] running={len(processes)}", flush=True)
@@ -539,21 +644,65 @@ def main():
             conn.execute("UPDATE folders SET folder_kind=?, cleanup_action=? WHERE id=?", (kind, action, fid))
             conn.commit()
 
-    # 사라진 폴더 표시
+            # Home 프로젝트 하위 재생성 가능 디렉터리 (node_modules/.venv/target 등, root_type=home_subdir)
+            if root_type == "home" and not top.name.startswith(".") \
+                    and top.name.lower() not in STANDARD_HOME and not is_rep:
+                for sub_path, runtime, reason in regenerable_subdirs(top):
+                    sinfo = scan_folder(sub_path)
+                    if sinfo["size_bytes"] < SUBDIR_MIN_SIZE:
+                        continue
+                    spath = str(sub_path)
+                    seen_paths.add(spath.lower())
+                    print(f"  [subdir] {sub_path.name}: {sinfo['size_bytes']/1e6:.1f} MB ({sub_path.parent.name})", flush=True)
+                    cur = conn.execute(
+                        "INSERT INTO folders(path,name,parent_path,root_type,size_bytes,file_count,dir_count,newest_mtime,oldest_mtime,"
+                        "sample_files,top_extensions,is_present,is_reparse,folder_kind,cleanup_action,first_seen_at,last_seen_at,scan_run_id)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT(path) DO UPDATE SET size_bytes=excluded.size_bytes,file_count=excluded.file_count,"
+                        "dir_count=excluded.dir_count,newest_mtime=excluded.newest_mtime,oldest_mtime=excluded.oldest_mtime,"
+                        "sample_files=excluded.sample_files,top_extensions=excluded.top_extensions,is_present=1,"
+                        "last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id RETURNING id",
+                        (spath, sub_path.name, str(top), "home_subdir", sinfo["size_bytes"], sinfo["file_count"], sinfo["dir_count"],
+                         sinfo["newest_mtime"], sinfo["oldest_mtime"], json.dumps(sinfo["sample_files"], ensure_ascii=False),
+                         json.dumps(sinfo["top_extensions"], ensure_ascii=False), 1, 0,
+                         "cache", "cache_candidate", ts, ts, run_id))
+                    sfid = cur.fetchone()[0]
+                    conn.execute("DELETE FROM folder_programs WHERE folder_id=?", (sfid,))
+                    if runtime:
+                        pid = ensure_program(conn, runtime, source="curated", ts=ts)
+                        if pid:
+                            link(conn, sfid, pid, 70, "curated", f"regenerable_subdir rule: {sub_path.name} ({reason})", ts)
+                    note_text = f"재생성 가능 디렉터리: {reason}"
+                    exists_note = conn.execute(
+                        "SELECT 1 FROM folder_notes WHERE folder_id=? AND note=?", (sfid, note_text)).fetchone()
+                    if not exists_note:
+                        conn.execute("INSERT INTO folder_notes(folder_id,note,source,created_at) VALUES(?,?, 'scan_rule', ?)",
+                                     (sfid, note_text, ts))
+                    conn.commit()
+
+    # 사라진 폴더 표시 (전제: 전체 스캔)
     all_paths = [r[0] for r in conn.execute("SELECT path FROM folders WHERE is_present=1")]
     for pth in all_paths:
         if pth.lower() not in seen_paths:
             conn.execute("UPDATE folders SET is_present=0 WHERE path=?", (pth,))
+    # 사라진 폴더의 링크는 더 이상 현재 상태가 아니다 — 지우고 스냅샷에도 남기지 않는다
+    conn.execute("DELETE FROM folder_programs WHERE folder_id IN (SELECT id FROM folders WHERE is_present=0)")
+    conn.commit()
 
     # 스냅샷 이력 기록: 이번 스캔에 '설치돼 있던' 레지스트리 프로그램 + 폴더↔프로그램 연결 전체.
     # 다음 스캔에서 사라진 프로그램이 있으면 v_removed_programs / v_orphan_history 가 잡아낸다.
     conn.execute(
         "INSERT OR IGNORE INTO program_seen_runs(scan_run_id,program_id)"
-        " SELECT ?, id FROM programs WHERE source='registry_uninstall' AND last_seen_at=?",
+        " SELECT ?, id FROM programs WHERE source IN ('registry_uninstall','vscode_extension') AND last_seen_at=?",
         (run_id, ts))
     conn.execute(
+        "INSERT OR IGNORE INTO folder_seen_runs(scan_run_id,folder_id)"
+        " SELECT ?, id FROM folders WHERE is_present=1 AND scan_run_id=?",
+        (run_id, run_id))
+    conn.execute(
         "INSERT OR IGNORE INTO folder_program_seen_runs(scan_run_id,folder_id,program_id,confidence,match_type)"
-        " SELECT ?, folder_id, program_id, confidence, match_type FROM folder_programs",
+        " SELECT ?, fp.folder_id, fp.program_id, fp.confidence, fp.match_type FROM folder_programs fp"
+        " JOIN folders f ON f.id=fp.folder_id WHERE f.is_present=1",
         (run_id,))
     conn.commit()
 

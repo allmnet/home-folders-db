@@ -195,6 +195,7 @@ struct Sqlite {
 
 // ------------------------------------------------------------------ 공용 유틸
 static bool g_verbose = false;
+static volatile bool g_stop_requested = false; // 서비스 중지 요청
 
 // 파이썬과 같은 로컬 ISO(콜론 오프셋) 형식의 타임스탬프
 static std::string now_iso() {
@@ -618,6 +619,7 @@ static int watch_all(UsageCollector &collector, const Options &opt) {
     bool running = true;
 
     while (running) {
+        if (g_stop_requested) break; // 서비스 중지 요청
         DWORD w = WaitForMultipleObjects((DWORD)events.size(), events.data(), FALSE, (DWORD)opt.interval_sec * 1000);
         if (w == WAIT_TIMEOUT) {
             // 이벤트 없음: 유휴. 종료 조건만 확인한다 (읽기는 계속 pending).
@@ -666,8 +668,56 @@ static int watch_all(UsageCollector &collector, const Options &opt) {
     return 0;
 }
 
+// ------------------------------------------------------------------ Windows 서비스 모드
+static SERVICE_STATUS_HANDLE g_svc_status = nullptr;
+static SERVICE_STATUS g_svc_state{};
+
+static void WINAPI svc_ctrl_handler(DWORD code) {
+    if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN) {
+        g_svc_state.dwCurrentState = SERVICE_STOP_PENDING;
+        SetServiceStatus(g_svc_status, &g_svc_state);
+        g_stop_requested = true; // 감시 루프가 다음 대기 후 종료한다
+    }
+}
+
+static int collector_main(int argc, wchar_t **argv);
+
+static void WINAPI svc_main(DWORD argc, wchar_t **argv) {
+    g_svc_status = RegisterServiceCtrlHandlerW(L"home-usage", svc_ctrl_handler);
+    if (!g_svc_status) return;
+    g_svc_state.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_state.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    g_svc_state.dwCurrentState = SERVICE_RUNNING;
+    SetServiceStatus(g_svc_status, &g_svc_state);
+
+    int rc = collector_main(argc, argv);
+
+    g_svc_state.dwCurrentState = SERVICE_STOPPED;
+    g_svc_state.dwWin32ExitCode = (DWORD)rc;
+    SetServiceStatus(g_svc_status, &g_svc_state);
+}
+
 // ------------------------------------------------------------------ main
 int wmain(int argc, wchar_t **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::wstring(argv[i]) == L"--service") {
+            SERVICE_TABLE_ENTRYW table[] = {{const_cast<wchar_t *>(L"home-usage"), svc_main}, {nullptr, nullptr}};
+            if (!StartServiceCtrlDispatcherW(table)) {
+                DWORD err = GetLastError();
+                if (err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
+                    // 콘솔에서 실행된 경우: 테스트 편의를 위해 일반 모드로 계속
+                    logf("--service: started outside the service manager (1063), running in console mode");
+                    return collector_main(argc, argv);
+                }
+                return (int)err;
+            }
+            return 0;
+        }
+    }
+    return collector_main(argc, argv);
+}
+
+static int collector_main(int argc, wchar_t **argv) {
     Options opt;
     wchar_t home[MAX_PATH];
     DWORD home_len = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);

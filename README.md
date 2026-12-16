@@ -209,6 +209,22 @@ exclude=C:\Windows\Temp
   `home-cleanup-ui.exe --set-autostart on` 으로 `HKCU\...\Run` 에 등록한다.
 - 수집기는 이벤트 버퍼가 넘치면 `scan_requests` 테이블에 재스캔 요청을 남긴다.
 
+### 실행 형태 세 가지 (하나만 선택)
+
+| 방식 | 시작 시점 | 권한 | 명령/설정 |
+|---|---|---|---|
+| 로그온 자동시작 | 로그인 후 | 관리자 불필요 | `HKCU\...\Run` (UI 설정 패널 또는 `--set-autostart on`) |
+| **Windows 서비스** | 부팅 시 | 설치 시 관리자 1회 | `install_service.ps1 -Db <db>` / `uninstall_service.ps1` |
+| 수동 | 필요할 때 | 불필요 | `home-usage.exe --db <db>` |
+
+서비스 모드(`--service`)는 `StartServiceCtrlDispatcher`로 SCM에 붙고, 서비스로는
+LocalSystem 계정에서 돌기 때문에 `--root`(사용자 홈), `--db`, `--log` 절대경로를
+반드시 넘긴다(설치 스크립트가 처리). 서비스와 로그온 자동시작을 **동시에 켜면
+수집기가 두 개** 뜨므로 하나는 끌 것.
+
+`home-db mcp`(MCP 서버)는 서비스가 아니라 AI 클라이언트가 세션마다 stdio로
+실행하는 프로세스다.
+
 ## Tests / CI
 
 ```powershell

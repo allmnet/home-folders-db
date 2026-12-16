@@ -195,7 +195,8 @@ public partial class MainWindow : Window
     private void ExitApp()
     {
         _reallyExit = true;
-        Close();
+        _tray?.Dispose();
+        System.Windows.Application.Current.Shutdown();
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)

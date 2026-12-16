@@ -12,6 +12,10 @@ public partial class App : System.Windows.Application
             Shutdown();
             return;
         }
-        new MainWindow().Show();
+        // --tray: 창 없이 트레이 아이콘으로만 상주 (종료는 트레이 메뉴)
+        bool trayOnly = e.Args.Contains("--tray");
+        ShutdownMode = trayOnly ? ShutdownMode.OnExplicitShutdown : ShutdownMode.OnLastWindowClose;
+        var window = new MainWindow();
+        if (!trayOnly) window.Show();
     }
 }

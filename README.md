@@ -130,6 +130,17 @@ OpenCode (`opencode.json`) 예시:
 미연결 폴더를 보고 AI(또는 사람)가 새 매핑을 추가한 뒤 `python scan.py --known-only`
 로 DB에 반영한다.
 
+AI 에이전트는 clone 없이 GitHub raw JSON으로 이 지식 베이스를 바로 읽어
+폴더 정체 조사에 쓸 수 있다 (`python export_mappings.py`로 재생성):
+
+```
+https://raw.githubusercontent.com/<owner>/home-folders-db/main/known_mappings.json
+```
+
+사용 방식: 로컬에서 폴더 목록(또는 스캔 결과의 폴더명만)을 얻어 AI에게 넘기면,
+AI가 이 JSON과 대조해 "이 폴더는 X 프로그램의 Y 데이터"를 근거와 함께 답한다.
+개인 PC의 인벤토리(용량·경로)는 DB에 남고, 레포에는 일반 지식만 공유된다.
+
 이 PC에서만 확인되는 개별 앱 관찰(용량·날짜 포함)은 `known_mappings_local.py`에
 두면 자동으로 병합되며, 이 파일은 `.gitignore` 대상이라 공개 레포에 올라가지 않는다.
 
@@ -155,6 +166,7 @@ home-folders-db/
 ├─ schema.sql             DB 설계
 ├─ scan.py                수집기 (레지스트리 + 프로세스 + exe 버전정보 + 용량)
 ├─ known_mappings.py      큐레이션 지식 (일반)
+├─ known_mappings.json    AI용 매핑 JSON (export_mappings.py 생성, GitHub raw 공개)
 ├─ known_mappings_local.py  로컬 전용 지식 (gitignore, 선택)
 ├─ db_query.py            조회 공용 로직
 ├─ query.py               CLI 조회

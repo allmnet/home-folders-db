@@ -43,6 +43,8 @@ python query.py largest --limit 20
 python query.py unknown --min-mb 50   # 정체를 조사해야 할 폴더
 python query.py stale                 # 오래되고 크고 미연결된 폴더
 python query.py program "Visual Studio Code"
+python query.py orphans       # 프로그램은 사라졌는데 폴더만 남은 삭제 후보
+python query.py removed       # 이전 스캔에 있다가 사라진 프로그램 (= 삭제한 프로그램)
 ```
 
 ## MCP server
@@ -65,8 +67,8 @@ OpenCode (`opencode.json`) 예시:
 ```
 
 도구: `db_stats`, `lookup_folder`, `folder_detail`, `largest_folders`,
-`unknown_folders`, `stale_candidates`, `program_folders`, `search_folders`,
-`add_folder_note`(쓰기), `set_cleanup_action`(쓰기).
+`unknown_folders`, `stale_candidates`, `orphan_candidates`, `removed_programs`,
+`program_folders`, `search_folders`, `add_folder_note`(쓰기), `set_cleanup_action`(쓰기).
 
 프로토콜 테스트: `python test_mcp.py`
 
@@ -85,9 +87,11 @@ OpenCode (`opencode.json`) 예시:
 | `folder_notes` | 폴더별 조사 메모 (MCP `add_folder_note`) |
 | `tistory_posts` | (선택) 블로그 글과의 연결 기록 |
 | `folder_search` | FTS5 통합검색 (폴더명/경로/프로그램/메모) |
+| `program_seen_runs` / `folder_program_seen_runs` | 스캔 스냅샷 이력 — 프로그램 삭제 감지용 |
 
 뷰: `v_folder_detail`, `v_unknown_folders`(AppData·dotfolder 중 연결이 약한 폴더),
-`v_largest_folders`, `v_stale_candidates`(180일+ 미수정 · 50MB+ · 미연결).
+`v_largest_folders`, `v_stale_candidates`(180일+ 미수정 · 50MB+ · 미연결),
+`v_removed_programs`(이전 스캔에 있다가 사라진 프로그램), `v_orphan_history`(그 프로그램의 폴더).
 
 연결 근거와 신뢰도:
 
@@ -98,6 +102,27 @@ OpenCode (`opencode.json`) 예시:
 - `curated` 75 — `known_mappings.py`의 조사 지식
 
 자세한 DDL은 [`schema.sql`](schema.sql) 참고.
+
+## 삭제한 프로그램 감지 (orphan detection)
+
+매 전체 스캔마다 "지금 설치된 레지스트리 프로그램"과 "폴더↔프로그램 연결"을
+스냅샷 테이블(`program_seen_runs`, `folder_program_seen_runs`)에 기록한다.
+프로그램을 지우고 다시 스캔하면:
+
+- `python query.py removed` — 이전 스냅샷에는 있었지만 최신 스캔에 없는 프로그램,
+  즉 **사용자가 삭제한 프로그램** 목록
+- `python query.py orphans` — 연결된 프로그램이 전부 사라진 폴더(삭제 후보)
+
+판정 티어:
+
+- `orphan_high` — 스냅샷 이력으로 삭제가 **확정된** 프로그램의 AppData 폴더
+  (폴더 안에 exe가 남아 있는 포터블 앱 설치 폴더는 제외)
+- `orphan_review` — 현재 상태 추정만으로 후보가 된 경우 (90일+ 미수정, 프로그램 흔적 없음).
+  게임 세이브·Home 폴더·updater 등은 이 티어에서 사람이 한 번 더 확인한다.
+
+현재 상태 추정만으로는 절대 `orphan_high`를 주지 않는다. 레지스트리에 없는
+포터블 앱, 캐시 도구(pip/pnpm 등), Windows 내장 컴포넌트는 오탐이 되기 때문이다.
+이 기능은 삭제하지 않는다 — 근거와 권장 행동을 보여줄 뿐이다.
 
 ## Curated mappings
 

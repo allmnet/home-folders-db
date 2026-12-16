@@ -11,6 +11,8 @@
   largest_folders        용량 큰 폴더
   unknown_folders        프로그램 연결이 약한/없는 폴더 (정리 후보 발굴)
   stale_candidates       오래+크고+미연결 폴더
+  orphan_candidates      프로그램은 사라졌는데 폴더만 남은 삭제 후보 (티어+근거)
+  removed_programs       이전 스캔에 있다가 사라진 프로그램 = 사용자가 삭제한 프로그램
   program_folders        프로그램 -> 그 프로그램이 만든 폴더 목록
   search_folders         FTS 통합검색
   add_folder_note        (쓰기) AI가 조사한 내용을 메모로 DB에 남김
@@ -54,6 +56,10 @@ TOOLS = [
          "min_size_mb": {"type": "number", "default": 0}}}},
     {"name": "stale_candidates", "description": "180일 이상 안 쓰이고 50MB 이상이며 설치 프로그램과 연결 안 된 폴더 (정리 후보)",
      "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 30}}}},
+    {"name": "orphan_candidates", "description": "연결된 프로그램은 현재 설치돼 있지 않은데 폴더만 남은 삭제 후보. tier(orphan_high|orphan_review)와 한국어 근거, 권장 행동 포함. 삭제는 하지 않는다.",
+     "inputSchema": {"type": "object", "properties": {"min_size_mb": {"type": "number", "default": 0}}}},
+    {"name": "removed_programs", "description": "이전 전체 스캔 스냅샷에는 있었지만 최신 스캔에서 사라진 레지스트리 프로그램 = 사용자가 삭제한 프로그램 목록",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "program_folders", "description": "프로그램 이름으로 검색해 그 프로그램이 만든 폴더 목록을 얻는다",
      "inputSchema": {"type": "object", "properties": {
          "program_name": {"type": "string"}}, "required": ["program_name"]}},
@@ -88,6 +94,10 @@ def call_tool(name, args):
             return dq.unknown_folders(conn, int(args.get("limit", 50)), float(args.get("min_size_mb", 0)))
         if name == "stale_candidates":
             return dq.stale_candidates(conn, int(args.get("limit", 30)))
+        if name == "orphan_candidates":
+            return dq.orphan_candidates(conn, float(args.get("min_size_mb", 0)))
+        if name == "removed_programs":
+            return dq.removed_programs(conn)
         if name == "program_folders":
             return dq.program_folders(conn, args["program_name"])
         if name == "search_folders":

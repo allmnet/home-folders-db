@@ -545,6 +545,18 @@ def main():
         if pth.lower() not in seen_paths:
             conn.execute("UPDATE folders SET is_present=0 WHERE path=?", (pth,))
 
+    # 스냅샷 이력 기록: 이번 스캔에 '설치돼 있던' 레지스트리 프로그램 + 폴더↔프로그램 연결 전체.
+    # 다음 스캔에서 사라진 프로그램이 있으면 v_removed_programs / v_orphan_history 가 잡아낸다.
+    conn.execute(
+        "INSERT OR IGNORE INTO program_seen_runs(scan_run_id,program_id)"
+        " SELECT ?, id FROM programs WHERE source='registry_uninstall' AND last_seen_at=?",
+        (run_id, ts))
+    conn.execute(
+        "INSERT OR IGNORE INTO folder_program_seen_runs(scan_run_id,folder_id,program_id,confidence,match_type)"
+        " SELECT ?, folder_id, program_id, confidence, match_type FROM folder_programs",
+        (run_id,))
+    conn.commit()
+
     rebuild_fts(conn)
     fcount = conn.execute("SELECT count(*) FROM folders WHERE is_present=1").fetchone()[0]
     conn.execute("UPDATE scan_runs SET finished_at=?, folder_count=?, status='done' WHERE id=?", (now_iso(), fcount, run_id))

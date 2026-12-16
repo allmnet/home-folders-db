@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """DB 조회 공용 모듈 (query.py CLI 와 mcp_server.py 가 공유)."""
 import json
+import re
 import sqlite3
+from datetime import date, timedelta
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -75,7 +77,8 @@ def folder_detail(conn, folder_id=None, path=None):
     d = dict(row)
     d["size_human"] = human_size(d["size_bytes"])
     d["programs"] = rows_to_dicts(conn.execute("""
-        SELECT p.name, p.publisher, p.version, p.install_location, fp.confidence, fp.match_type, fp.evidence
+        SELECT p.id AS program_id, p.name, p.publisher, p.version, p.install_location, p.source,
+               fp.confidence, fp.match_type, fp.evidence
         FROM folder_programs fp JOIN programs p ON p.id=fp.program_id
         WHERE fp.folder_id=? ORDER BY fp.confidence DESC""", (d["id"],)))
     d["executables"] = rows_to_dicts(conn.execute(
@@ -142,6 +145,189 @@ def search(conn, query, limit=30):
     except sqlite3.Error:
         pass
     return lookup_folder(conn, query, limit)
+
+
+# ---------------------------------------------------------------- 삭제 후보 (orphan) 판정
+CONTAINER_FOLDER_NAMES = {"programs", "packages", "microsoft", "google", "common files"}
+
+
+def _alias_norm(name):
+    """프로그램 존재 대조용 별칭 정규화: 괄호 접미사 제거 후 영숫자만 남긴다.
+    예: 'LM Studio (updater)' -> 'lmstudio', 'hex (음성 인식 앱)' -> 'hex'"""
+    if not name:
+        return ""
+    s = re.sub(r"\(.*?\)", " ", name).lower()
+    s = re.sub(r"[^0-9a-z가-힣]+", "", s)
+    return s
+
+
+def _tokens(*texts):
+    out = set()
+    for t in texts:
+        if t:
+            out.update(w for w in re.split(r"[^0-9a-z가-힣]+", t.lower()) if len(w) >= 4)
+    return out - {"cache", "캐시"}
+
+
+def _program_existence(conn):
+    """프로그램이 '지금도 존재하는가'를 세 증거로 판정해 정규화 이름 집합들을 만든다."""
+    registry_norms, install_exists_norms = set(), set()
+    alive_tokens = set()
+    # 최신 스냅샷에 포함된 레지스트리 프로그램만 '현재 설치됨'으로 친다.
+    # (프로그램 행은 이력으로 DB에 남으므로, 스냅샷에 없으면 삭제된 것으로 본다)
+    try:
+        latest_seen = {r[0] for r in conn.execute(
+            "SELECT program_id FROM program_seen_runs"
+            " WHERE scan_run_id = (SELECT max(id) FROM scan_runs WHERE status='done')")}
+    except sqlite3.Error:
+        latest_seen = set()
+    for r in conn.execute("SELECT id, name, publisher, source, install_location FROM programs"):
+        an = _alias_norm(r["name"])
+        if not an:
+            continue
+        is_registry = r["source"] == "registry_uninstall" and (not latest_seen or r["id"] in latest_seen)
+        install_ok = bool(r["install_location"]) and Path(r["install_location"]).exists()
+        if is_registry:
+            registry_norms.add(an)
+        if install_ok:
+            install_exists_norms.add(an)
+        if is_registry or install_ok:
+            # 'TechSmith Camtasia'(큐레이션명) ↔ 레지스트리 'Camtasia 2022' 같은 토큰 일치 허용
+            alive_tokens.update(_tokens(r["name"], r["publisher"],
+                                        Path(r["install_location"]).name if r["install_location"] else ""))
+    # 폴더 안 exe가 실제로 존재하는 프로그램 (포터블 앱 포함)
+    exe_norms = set()
+    for r in conn.execute("""
+            SELECT DISTINCT p.name AS pname, e.path AS epath
+            FROM executables e
+            JOIN folder_programs fp ON fp.folder_id = e.folder_id
+            JOIN programs p ON p.id = fp.program_id"""):
+        if Path(r["epath"]).exists():
+            an = _alias_norm(r["pname"])
+            if an:
+                exe_norms.add(an)
+                alive_tokens.update(_tokens(r["pname"]))
+    return registry_norms, install_exists_norms, exe_norms, alive_tokens
+
+
+def removed_programs(conn):
+    """이전 전체 스캔에는 있었지만 최신 스캔에서 사라진 레지스트리 프로그램 (사용자가 삭제한 것)."""
+    rows = rows_to_dicts(conn.execute("""
+        SELECT p.id AS program_id, p.name, p.publisher, p.version, p.install_location, p.last_seen_run_at,
+               (SELECT count(DISTINCT folder_id) FROM v_orphan_history oh WHERE oh.removed_program = p.name) AS orphan_folder_count
+        FROM v_removed_programs p ORDER BY p.name"""))
+    return rows
+
+
+def orphan_candidates(conn, min_size_mb=0):
+    """프로그램은 사라졌는데 폴더만 남은 '삭제 후보' 목록.
+
+    판정:
+      - 연결된 프로그램이 전부 '지금 존재하지 않음' (레지스트리·설치경로·exe·토큰 일치 어느 것도 없음)
+      - 컨테이너 폴더(Programs/Packages/Microsoft/Google)·공용 프로그램 폴더는 제외
+      - 폴더 안에 exe가 남아 있으면 포터블 앱 설치 폴더로 보고 제외 (updater 캐시는 review로)
+      - 현재 상태 추정만으로는 orphan_review까지만. orphan_high는 스냅샷 이력
+        (이전 스캔에 있던 프로그램이 최신 스캔에서 사라짐)으로 확정된 경우에만 부여한다.
+      - 현재 상태 후보는 AppData Local/Roaming, 90일 이상 미수정, 캐시성 프로그램명 아님,
+        게임 데이터 아님 조건에서만 허용 (Home/LocalLow 폴더는 스냅샷 확정 건만).
+    """
+    registry_norms, install_norms, exe_norms, alive_tokens = _program_existence(conn)
+    alive = registry_norms | install_norms | exe_norms
+
+    def program_alive(name):
+        if _alias_norm(name) in alive:
+            return True
+        return bool(_tokens(name) & alive_tokens)
+
+    history = {}
+    try:
+        for r in conn.execute("SELECT folder_id, removed_program FROM v_orphan_history"):
+            history.setdefault(r["folder_id"], []).append(r["removed_program"])
+    except sqlite3.Error:
+        pass
+
+    mappings = conn.execute("SELECT pattern, note_kr FROM known_mappings").fetchall()
+
+    def mapping_note(root_type, name, path):
+        low = path.lower()
+        for m in mappings:
+            pat = m["pattern"].lower()
+            if ":" in pat and pat.split(":", 1)[0] in ("home", "appdata_local", "appdata_roaming", "appdata_locallow"):
+                rt, nm = pat.split(":", 1)
+                if rt == root_type and nm == name.lower():
+                    return m["note_kr"] or ""
+            elif pat in low:
+                return m["note_kr"] or ""
+        return ""
+
+    out = []
+    folders = conn.execute("""
+        SELECT * FROM folders WHERE is_present=1
+          AND (root_type LIKE 'appdata%' OR name LIKE '.%')""").fetchall()
+    min_bytes = int(min_size_mb * 1024 * 1024)
+    for f in folders:
+        if f["size_bytes"] < min_bytes or f["name"].lower() in CONTAINER_FOLDER_NAMES:
+            continue
+        links = conn.execute("""
+            SELECT p.name, p.source FROM folder_programs fp JOIN programs p ON p.id=fp.program_id
+            WHERE fp.folder_id=?""", (f["id"],)).fetchall()
+        if not links:
+            continue
+        if any("공용" in (r["name"] or "") or (r["name"] or "").lower().startswith("xdg") for r in links):
+            continue
+        absent = [r["name"] for r in links if not program_alive(r["name"])]
+        if not absent or len(absent) < len(links):
+            continue  # 전부 사라진 경우만 후보 (일부 프로그램만 사라진 공유 폴더는 제외)
+        exe_present = any(Path(r[0]).exists() for r in
+                          conn.execute("SELECT path FROM executables WHERE folder_id=? LIMIT 10", (f["id"],)))
+        is_updater = "updater" in f["name"].lower()
+        if exe_present and not is_updater:
+            continue  # 포터블 앱/설치 폴더가 아직 살아 있음
+        kind = f["folder_kind"] or "program_data"
+        snapshot_removed = f["id"] in history
+        # 현재 상태만으로 판정할 때의 오탐 방지 (스냅샷 확정 건은 아래에서 별도 허용)
+        cutoff90 = (date.today() - timedelta(days=90)).isoformat()
+        stale90 = (not f["newest_mtime"]) or (f["newest_mtime"][:10] <= cutoff90)
+        cache_named = all(any(w in (r["name"] or "").lower() for w in ("cache", "캐시")) for r in links)
+        platform = f["name"].lower() in {"steam", "epicgameslauncher", "battlenet", "riotclientservices"}
+        eligible_current = (
+            f["root_type"] in ("appdata_local", "appdata_roaming")
+            and kind not in ("game_data",)
+            and stale90 and not cache_named and not platform
+        )
+        if not snapshot_removed and not eligible_current:
+            continue
+        reasons = [f"연결 프로그램이 현재 설치돼 있지 않음: {', '.join(absent)}"]
+        # orphan_high는 스냅샷 이력으로 삭제가 확정된 경우에만 (현재 상태 추정만으론 절대 high 금지)
+        tier = "orphan_review"
+        if snapshot_removed and f["root_type"].startswith("appdata") \
+                and kind not in ("game_data", "user_data", "user_project") \
+                and not (exe_present and not is_updater):
+            tier = "orphan_high"
+            reasons.append("스냅샷 이력으로 삭제가 확정된 프로그램의 폴더")
+        if f["root_type"] == "home" or kind in ("game_data", "user_data", "user_project"):
+            reasons.append("게임 세이브·사용자 데이터 폴더 — 삭제 시 데이터 소실 가능, 직접 확인 필요")
+        if is_updater:
+            reasons.append("업데이터 캐시 폴더")
+        if exe_present and is_updater:
+            reasons.append("폴더 안 설치 파일(updater)이 남아 있음")
+        if snapshot_removed:
+            reasons.append(f"이전 스캔에 있던 프로그램이 사라짐: {', '.join(sorted(set(history[f['id']])))}")
+        if not f["newest_mtime"]:
+            reasons.append("파일 없음(빈 폴더)")
+        out.append({
+            "folder_id": f["id"], "path": f["path"], "name": f["name"], "root_type": f["root_type"],
+            "size_bytes": f["size_bytes"], "newest_mtime": f["newest_mtime"],
+            "folder_kind": kind, "cleanup_action": f["cleanup_action"],
+            "tier": tier, "absent_programs": absent,
+            "linked_programs": [r["name"] for r in links],
+            "reasons_kr": reasons,
+            "mapping_note": mapping_note(f["root_type"], f["name"], f["path"]),
+            "suggested_action_kr": ("삭제 후보 — 프로그램 흔적만 남음" if tier == "orphan_high"
+                                    else "확인 후 삭제 판단 (게임 세이브/업데이터 등)"),
+        })
+    out.sort(key=lambda d: d["size_bytes"], reverse=True)
+    return rows_to_dicts(out)
 
 
 def add_note(conn, folder_id, note, source="ai"):

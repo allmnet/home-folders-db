@@ -33,6 +33,8 @@ def main():
             ("lookup_folder", {"text": "Google"}),
             ("largest_folders", {"limit": 3}),
             ("unknown_folders", {"limit": 3, "min_size_mb": 50}),
+            ("orphan_candidates", {"min_size_mb": 10}),
+            ("removed_programs", {}),
         ], start=3):
             r = send(proc, {"jsonrpc": "2.0", "id": i, "method": "tools/call",
                             "params": {"name": tool, "arguments": args}})

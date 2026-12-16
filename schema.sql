@@ -117,6 +117,24 @@ CREATE TABLE IF NOT EXISTS folder_notes (
     created_at  TEXT NOT NULL
 );
 
+-- ---------------------------------------------------------------- 스캔 스냅샷 이력 (프로그램 삭제 감지용)
+-- 원리: 매 전체 스캔마다 '현재 설치된 레지스트리 프로그램'과 '폴더↔프로그램 연결'을 스냅샷으로 남긴다.
+-- 프로그램을 지우고 재스캔하면, 이전 스냅샷에만 있던 프로그램 = 제거된 프로그램,
+-- 그리고 그 프로그램과 연결돼 있던 폴더 = 삭제 후보(orphan)로 판정한다.
+CREATE TABLE IF NOT EXISTS program_seen_runs (
+    scan_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+    program_id  INTEGER NOT NULL REFERENCES programs(id),
+    PRIMARY KEY (scan_run_id, program_id)
+);
+CREATE TABLE IF NOT EXISTS folder_program_seen_runs (
+    scan_run_id INTEGER NOT NULL REFERENCES scan_runs(id),
+    folder_id   INTEGER NOT NULL REFERENCES folders(id),
+    program_id  INTEGER NOT NULL REFERENCES programs(id),
+    confidence  INTEGER,
+    match_type  TEXT,
+    PRIMARY KEY (scan_run_id, folder_id, program_id, match_type)
+);
+
 -- ---------------------------------------------------------------- Tistory 연결
 -- 한 행 = 이 DB 의 한 엔트리를 Tistory 글 하나로 발행한 기록
 -- mode: index(전체 지도 글 1개) | folder(폴더별 글) | program(프로그램별 글)
@@ -145,6 +163,8 @@ DROP VIEW IF EXISTS v_folder_detail;
 DROP VIEW IF EXISTS v_unknown_folders;
 DROP VIEW IF EXISTS v_largest_folders;
 DROP VIEW IF EXISTS v_stale_candidates;
+DROP VIEW IF EXISTS v_removed_programs;
+DROP VIEW IF EXISTS v_orphan_history;
 CREATE VIEW IF NOT EXISTS v_folder_detail AS
 SELECT f.id AS folder_id, f.path, f.name, f.root_type, f.size_bytes,
        f.file_count, f.newest_mtime, f.folder_kind, f.cleanup_action,
@@ -173,3 +193,30 @@ WHERE newest_mtime IS NOT NULL
   AND date(newest_mtime) < date('now','-180 days')
   AND size_bytes >= 50*1024*1024
   AND (best_program IS NULL OR best_confidence < 60);
+
+-- 이전 스냅샷에는 있었지만 최신 스캔에서 사라진 프로그램 = 사용자가 삭제한 프로그램
+CREATE VIEW IF NOT EXISTS v_removed_programs AS
+SELECT p.id, p.name, p.publisher, p.version, p.install_location,
+       (SELECT max(sr.started_at) FROM program_seen_runs psr
+         JOIN scan_runs sr ON sr.id = psr.scan_run_id
+         WHERE psr.program_id = p.id) AS last_seen_run_at
+FROM programs p
+WHERE EXISTS (SELECT 1 FROM program_seen_runs psr WHERE psr.program_id = p.id)
+  AND p.id NOT IN (SELECT program_id FROM program_seen_runs
+                    WHERE scan_run_id = (SELECT max(id) FROM scan_runs WHERE status='done'));
+
+-- 제거된 프로그램과 연결돼 있었고 아직 남아 있는 폴더 = orphan (삭제 후보의 핵심 신호)
+CREATE VIEW IF NOT EXISTS v_orphan_history AS
+SELECT DISTINCT f.id AS folder_id, f.path, f.name, f.root_type, f.size_bytes,
+       f.newest_mtime, f.folder_kind, f.cleanup_action, p.name AS removed_program
+FROM folder_program_seen_runs fpsr
+JOIN folders f ON f.id = fpsr.folder_id
+JOIN programs p ON p.id = fpsr.program_id
+WHERE f.is_present = 1
+  AND fpsr.scan_run_id < (SELECT max(id) FROM scan_runs WHERE status='done')
+  -- 큐레이션/exe 출신 프로그램 행은 애초에 스냅샷 대상이 아니므로, 레지스트리로 확인된 이력이 있는 프로그램만 본다
+  AND EXISTS (SELECT 1 FROM program_seen_runs psr0
+               WHERE psr0.program_id = p.id
+                 AND psr0.scan_run_id < (SELECT max(id) FROM scan_runs WHERE status='done'))
+  AND p.id NOT IN (SELECT program_id FROM program_seen_runs
+                    WHERE scan_run_id = (SELECT max(id) FROM scan_runs WHERE status='done'));

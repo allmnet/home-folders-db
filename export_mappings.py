@@ -13,8 +13,8 @@ HERE = Path(__file__).resolve().parent
 OUT = HERE / "known_mappings.json"
 
 
-def main():
-    rows = [
+def to_rows(mappings):
+    return [
         {
             "pattern": pattern,
             "program_name": program,
@@ -23,10 +23,23 @@ def main():
             "cleanup_action": action,
             "note_kr": note,
         }
-        for pattern, program, publisher, kind, action, note in KNOWN_MAPPINGS
+        for pattern, program, publisher, kind, action, note in mappings
     ]
+
+
+def main():
+    rows = to_rows(KNOWN_MAPPINGS)
     OUT.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {len(rows)} mappings -> {OUT}")
+
+    # 로컬 전용 매핑도 JSON으로 (이 파일은 .gitignore 대상)
+    local_py = HERE / "known_mappings_local.py"
+    if local_py.exists():
+        from known_mappings_local import LOCAL_KNOWN_MAPPINGS
+        local_out = HERE / "known_mappings_local.json"
+        local_rows = to_rows(LOCAL_KNOWN_MAPPINGS)
+        local_out.write_text(json.dumps(local_rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"wrote {len(local_rows)} local mappings -> {local_out}")
 
 
 if __name__ == "__main__":

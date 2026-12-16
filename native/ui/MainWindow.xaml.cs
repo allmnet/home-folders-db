@@ -63,6 +63,10 @@ public partial class MainWindow : Window
     private List<FolderItem> _all = new();
     private string _dbPath = "";
     private bool _ready; // XAML 초기화 중 이벤트가 먼저 오는 것을 막는다
+    private System.Windows.Forms.NotifyIcon? _tray;
+    private System.Windows.Forms.ToolStripMenuItem? _collectorItem;
+    private System.Windows.Forms.ToolStripMenuItem? _autostartItem;
+    private bool _reallyExit;
 
     public MainWindow()
     {
@@ -80,6 +84,116 @@ public partial class MainWindow : Window
         Grid.ItemsSource = _view;
         _ready = true;
         LoadData();
+        InitTray();
+    }
+
+    // ------------------------------------------------------------------ 트레이 아이콘 + 메뉴
+    private void InitTray()
+    {
+        _tray = new System.Windows.Forms.NotifyIcon
+        {
+            Text = "Home Cleanup DB",
+            Icon = MakeTrayIcon(),
+            Visible = true,
+        };
+        var menu = new System.Windows.Forms.ContextMenuStrip();
+        var open = new System.Windows.Forms.ToolStripMenuItem("후보 목록 열기", null, (_, _) => ShowMain());
+        var deleted = new System.Windows.Forms.ToolStripMenuItem("삭제 목록", null, (_, _) => OpenDeletedWindow());
+        _collectorItem = new System.Windows.Forms.ToolStripMenuItem("수집기 시작", null, (_, _) => ToggleCollector());
+        _autostartItem = new System.Windows.Forms.ToolStripMenuItem("자동 시작", null, (_, _) => ToggleAutostart())
+        {
+            Checked = AppConfig.IsAutostartEnabled,
+        };
+        var exit = new System.Windows.Forms.ToolStripMenuItem("종료", null, (_, _) => ExitApp());
+        menu.Items.AddRange(new System.Windows.Forms.ToolStripItem[]
+        {
+            open, deleted,
+            new System.Windows.Forms.ToolStripSeparator(),
+            _collectorItem, _autostartItem,
+            new System.Windows.Forms.ToolStripSeparator(),
+            exit,
+        });
+        _tray.ContextMenuStrip = menu;
+        _tray.DoubleClick += (_, _) => ShowMain();
+        UpdateCollectorMenu();
+    }
+
+    // 파일 돋보기 아이콘을 런타임에 그린다 (별도 ico 자산 불필요)
+    private static System.Drawing.Icon MakeTrayIcon()
+    {
+        using var bmp = new System.Drawing.Bitmap(32, 32);
+        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(System.Drawing.Color.Transparent);
+            using var page = new System.Drawing.SolidBrush(System.Drawing.Color.White);
+            using var docPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(60, 90, 160), 2f);
+            g.FillRectangle(page, 4, 3, 15, 19);
+            g.DrawRectangle(docPen, 4, 3, 15, 19);
+            for (int i = 0; i < 3; i++) g.DrawLine(docPen, 7, 9 + i * 4, 16, 9 + i * 4);
+            using var lens = new System.Drawing.Pen(System.Drawing.Color.FromArgb(200, 40, 40), 2.8f);
+            g.DrawEllipse(lens, 14, 12, 12, 12);
+            g.DrawLine(lens, 24, 21, 30, 27);
+        }
+        IntPtr h = bmp.GetHicon();
+        using var tmp = System.Drawing.Icon.FromHandle(h);
+        var icon = (System.Drawing.Icon)tmp.Clone();
+        DestroyIcon(h);
+        return icon;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    private void UpdateCollectorMenu()
+    {
+        bool running = Process.GetProcessesByName("home-usage").Length > 0;
+        if (_collectorItem != null) _collectorItem.Text = running ? "수집기 중지" : "수집기 시작";
+        if (_autostartItem != null) _autostartItem.Checked = AppConfig.IsAutostartEnabled;
+    }
+
+    private void ToggleCollector()
+    {
+        try
+        {
+            var procs = Process.GetProcessesByName("home-usage");
+            if (procs.Length > 0)
+            {
+                foreach (var p in procs) p.Kill();
+            }
+            else
+            {
+                string exe = AppConfig.FindCollectorExe();
+                if (exe.Length == 0) { TbStatus.Text = "수집기 exe를 찾을 수 없습니다"; return; }
+                Process.Start(new ProcessStartInfo(exe, $"--hide --db \"{_dbPath}\"") { UseShellExecute = false });
+            }
+        }
+        catch (Exception ex) { TbStatus.Text = "수집기 전환 실패: " + ex.Message; }
+        UpdateCollectorMenu();
+    }
+
+    private void ToggleAutostart()
+    {
+        string exe = AppConfig.FindCollectorExe();
+        bool on = !AppConfig.IsAutostartEnabled;
+        if (on && exe.Length == 0) { TbStatus.Text = "수집기 exe를 찾을 수 없습니다"; return; }
+        AppConfig.SetAutostart(on, exe, _dbPath);
+        UpdateCollectorMenu();
+    }
+
+    private void ShowMain()
+    {
+        Show();
+        WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    private void OpenDeletedWindow() => new DeletedWindow(_dbPath).Show();
+
+    private void ExitApp()
+    {
+        _reallyExit = true;
+        Close();
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
@@ -99,6 +213,14 @@ public partial class MainWindow : Window
         {
             // 설정 저장 실패가 종료를 막지 않는다
         }
+        if (!_reallyExit)
+        {
+            // 창 닫기 = 트레이로 최소화 (종료는 트레이 메뉴 '종료')
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+        _tray?.Dispose();
         base.OnClosing(e);
     }
 
@@ -192,6 +314,15 @@ public partial class MainWindow : Window
     private SqliteConnection OpenDb() =>
         new SqliteConnection($"Data Source={_dbPath};Mode=ReadWrite;");
 
+    private static void EnsureTables(SqliteConnection conn)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "CREATE TABLE IF NOT EXISTS recycled_items (" +
+                          " id INTEGER PRIMARY KEY, path TEXT NOT NULL, size_bytes INTEGER," +
+                          " recycled_at TEXT NOT NULL, folder_id INTEGER)";
+        cmd.ExecuteNonQuery();
+    }
+
     private void LoadData()
     {
         _all = new List<FolderItem>();
@@ -203,6 +334,7 @@ public partial class MainWindow : Window
         }
         using var conn = OpenDb();
         conn.Open();
+        EnsureTables(conn);
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT f.id, f.path, f.name, f.root_type, f.size_bytes, f.newest_mtime,
@@ -334,8 +466,12 @@ public partial class MainWindow : Window
                     UPDATE folders SET is_present = 0 WHERE id = $id;
                     INSERT INTO folder_notes(folder_id, note, source, created_at)
                     VALUES($id, 'UI에서 휴지통으로 보냄', 'ai', datetime('now','localtime'));
+                    INSERT INTO recycled_items(path, size_bytes, recycled_at, folder_id)
+                    VALUES($path, $size, datetime('now','localtime'), $id);
                     """;
                 cmd.Parameters.AddWithValue("$id", it.Id);
+                cmd.Parameters.AddWithValue("$path", it.Path);
+                cmd.Parameters.AddWithValue("$size", it.SizeBytes);
                 cmd.ExecuteNonQuery();
                 done++;
             }

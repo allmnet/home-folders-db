@@ -220,6 +220,24 @@ def removed_programs(conn):
         SELECT p.id AS program_id, p.name, p.publisher, p.version, p.install_location, p.last_seen_run_at,
                (SELECT count(DISTINCT folder_id) FROM v_orphan_history oh WHERE oh.removed_program = p.name) AS orphan_folder_count
         FROM v_removed_programs p ORDER BY p.name"""))
+    # "업데이트로 교체된 구버전"과 실제 삭제를 구분한다
+    try:
+        live_prefixes = set()
+        for r in conn.execute("""
+                SELECT install_location FROM programs
+                WHERE source='vscode_extension' AND install_location<>''
+                  AND id IN (SELECT program_id FROM program_seen_runs
+                             WHERE scan_run_id=(SELECT max(id) FROM scan_runs WHERE status='done'))"""):
+            path = (r[0] or "").lower()
+            if "-" in path:
+                live_prefixes.add(path.rsplit("-", 1)[0])
+        for row in rows:
+            install = (row.get("install_location") or "").lower()
+            row["change_kind"] = ("updated"
+                                  if install and "-" in install and install.rsplit("-", 1)[0] in live_prefixes
+                                  else "removed")
+    except sqlite3.Error:
+        pass
     return rows
 
 

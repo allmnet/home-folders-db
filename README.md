@@ -159,6 +159,27 @@ AI가 이 JSON과 대조해 "이 폴더는 X 프로그램의 Y 데이터"를 근
 발행 후 `record_tistory.py`로 `post_id`를 DB에 연결한다. 로컬 경로가 섞이므로
 기본 전제는 **비공개(private)** 발행이다.
 
+## C++ DB 도구: home-db (Python 대안)
+
+`native/db` 는 분석/DB 도구를 C++ 하나의 exe 로 통합한다 (의존성 없음, JSON 파서 자체 구현):
+
+```powershell
+cmake -S native/db -B native/db/build -A x64
+cmake --build native/db/build --config Release
+
+set HOME_DB=native\db\build\Release\home-db.exe
+%HOME_DB% scan --db data\home_folders.db                  # 전체 스캔
+%HOME_DB% scan --db data\home_folders.db --known-only     # 매핑만 적용
+%HOME_DB% scan --db data\home_folders.db --no-probe       # 사용중 판정(Restart Manager) 생략
+%HOME_DB% query stats --db data\home_folders.db
+%HOME_DB% query lookup Chrome --db data\home_folders.db
+%HOME_DB% query orphans --db data\home_folders.db
+%HOME_DB% mcp --db data\home_folders.db                   # MCP stdio 서버
+```
+
+Python 도구(`scan.py`, `query.py`, `mcp_server.py`)와 같은 DB·같은 결과를 목표로 한다.
+매핑 지식은 `known_mappings.json`(+ 있으면 `known_mappings_local.json`)에서 읽는다.
+
 ## Native apps (선택): 상주 수집기 + UI
 
 | 경로 | 스택 | 역할 |

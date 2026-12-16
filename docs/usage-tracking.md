@@ -96,6 +96,18 @@ ETW 또는 Sysmon을 쓰고 소비·집계만 우리 코드로 한다. 다만 �
    - 프로그램 없음 + 미사용(180일) → `orphan_high` 승격
    - 최근 사용 → 무조건 `keep`
 
+## 여러 루트(드라이브 단위) 감시
+
+`--root` 는 반복 지정할 수 있다 (예: `--root %USERPROFILE% --root D:\`).
+수집기는 루트마다 `ReadDirectoryChangesW` 핸들을 하나 두고 `WaitForMultipleObjects` 로
+모두 기다리므로, 루트가 늘어도 유휴 CPU 는 여전히 0 이다.
+
+주의:
+- 이벤트가 많은 루트(C:\ 전체 등)는 `--exclude` 로 Windows·Program Files·임시 경로를 걸러야
+  Restart Manager 호출이 늘지 않는다.
+- 귀속 대상 폴더는 `folders` 테이블에 있어야 한다. 다른 드라이브를 추적하려면
+  `scan.py` 를 그 경로에 대해서도 돌려 폴더 행을 만들어 두면 된다.
+
 ## 최소 리소스 설정
 
 - 수집은 대상 루트(`%USERPROFILE%`) 아래 이벤트만, 민감 경로(`.ssh`, `.azure` 등)는 필터 제외

@@ -277,6 +277,7 @@ static std::vector<std::wstring> processes_using(const std::wstring &file) {
 struct Options {
     std::wstring db_path = L"data\\home_folders.db";
     std::wstring root;             // 기본 %USERPROFILE%
+    std::vector<std::wstring> roots; // --root 반복 지정 (드라이브 단위 등). 비면 root 하나.
     bool usage_detail = false;
     bool hide_console = false;
     std::wstring log_path;
@@ -567,63 +568,101 @@ static void apply_low_priority() {
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
 }
 
-// ------------------------------------------------------------------ 감시 루프
-static int watch(UsageCollector &collector, const Options &opt) {
-    HANDLE h = CreateFileW(opt.root.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        logf("cannot open watch root (%lu)", GetLastError());
-        return 1;
-    }
-    const DWORD flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
-                        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
-    std::vector<BYTE> buffer(64 * 1024);
+// ------------------------------------------------------------------ 감시 루프 (다중 루트)
+struct RootWatch {
+    std::wstring root;
+    HANDLE dir = INVALID_HANDLE_VALUE;
+    HANDLE ev = nullptr;
     OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::vector<BYTE> buffer;
+};
 
+static const DWORD WATCH_FLAGS = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+
+static bool start_read(RootWatch &rw) {
+    ResetEvent(rw.ev);
+    if (ReadDirectoryChangesW(rw.dir, rw.buffer.data(), (DWORD)rw.buffer.size(), TRUE, WATCH_FLAGS, nullptr, &rw.ov, nullptr))
+        return true;
+    return GetLastError() == ERROR_IO_PENDING;
+}
+
+static int watch_all(UsageCollector &collector, const Options &opt) {
+    std::vector<RootWatch> roots;
+    for (auto &root : opt.roots) {
+        RootWatch rw;
+        rw.root = root;
+        rw.dir = CreateFileW(root.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+        if (rw.dir == INVALID_HANDLE_VALUE) {
+            logf("cannot open watch root %ls (%lu)", root.c_str(), GetLastError());
+            continue;
+        }
+        rw.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        rw.ov.hEvent = rw.ev;
+        rw.buffer.resize(64 * 1024);
+        if (!start_read(rw)) {
+            CloseHandle(rw.ev);
+            CloseHandle(rw.dir);
+            continue;
+        }
+        logf("watching %ls", root.c_str());
+        roots.push_back(std::move(rw));
+    }
+    if (roots.empty()) return 1;
+    logf("usage_detail=%s, interval=%ds, roots=%zu", opt.usage_detail ? "on" : "off", opt.interval_sec, roots.size());
+
+    std::vector<HANDLE> events;
+    for (auto &rw : roots) events.push_back(rw.ev);
     auto started = std::chrono::steady_clock::now();
     bool running = true;
-    std::set<std::wstring> pending;
-    logf("watching %ls (usage_detail=%s, interval=%ds)", opt.root.c_str(), opt.usage_detail ? "on" : "off", opt.interval_sec);
 
     while (running) {
-        ResetEvent(ov.hEvent);
-        if (!ReadDirectoryChangesW(h, buffer.data(), (DWORD)buffer.size(), TRUE, flags, nullptr, &ov, nullptr)) {
-            if (GetLastError() != ERROR_IO_PENDING) break;
-        }
-        DWORD w = WaitForSingleObject(ov.hEvent, (DWORD)opt.interval_sec * 1000);
-        if (w == WAIT_OBJECT_0) {
+        DWORD w = WaitForMultipleObjects((DWORD)events.size(), events.data(), FALSE, (DWORD)opt.interval_sec * 1000);
+        if (w == WAIT_TIMEOUT) {
+            // 이벤트 없음: 유휴. 종료 조건만 확인한다 (읽기는 계속 pending).
+        } else if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + events.size()) {
+            RootWatch &rw = roots[w - WAIT_OBJECT_0];
             DWORD bytes = 0;
-            if (!GetOverlappedResult(h, &ov, &bytes, FALSE)) break;
-            if (bytes == 0) {
-                logf("buffer overflow: events lost, requesting rescan");
-                collector.request_scan("events_lost", "ReadDirectoryChangesW buffer overflow - 일부 이벤트 유실, 전체 재스캔 권장");
-            } else {
-                BYTE *p = buffer.data();
-                for (;;) {
-                    auto *fni = reinterpret_cast<FILE_NOTIFY_INFORMATION *>(p);
-                    pending.insert(opt.root + L"\\" + std::wstring(fni->FileName, fni->FileNameLength / sizeof(WCHAR)));
-                    if (fni->NextEntryOffset == 0) break;
-                    p += fni->NextEntryOffset;
+            if (GetOverlappedResult(rw.dir, &rw.ov, &bytes, FALSE)) {
+                std::set<std::wstring> pending;
+                if (bytes == 0) {
+                    logf("buffer overflow on %ls: events lost, requesting rescan", rw.root.c_str());
+                    collector.request_scan("events_lost", "ReadDirectoryChangesW buffer overflow - 일부 이벤트 유실, 전체 재스캔 권장");
+                } else {
+                    BYTE *p = rw.buffer.data();
+                    for (;;) {
+                        auto *fni = reinterpret_cast<FILE_NOTIFY_INFORMATION *>(p);
+                        pending.insert(rw.root + L"\\" + std::wstring(fni->FileName, fni->FileNameLength / sizeof(WCHAR)));
+                        if (fni->NextEntryOffset == 0) break;
+                        p += fni->NextEntryOffset;
+                    }
                 }
+                // 이벤트 직후 즉시 처리 (파일이 사라지기 전에 귀속). 비용은 폴더 캐시가 제한.
+                if (!pending.empty()) collector.on_files_changed(pending);
+                if (!start_read(rw)) {
+                    logf("read failed on %ls, stopping that root", rw.root.c_str());
+                    events.erase(events.begin() + (w - WAIT_OBJECT_0));
+                    CloseHandle(rw.ev);
+                    CloseHandle(rw.dir);
+                    roots.erase(roots.begin() + (w - WAIT_OBJECT_0));
+                    if (events.empty()) running = false;
+                }
+            } else {
+                running = false;
             }
-        } else if (w == WAIT_TIMEOUT) {
-            CancelIo(h);
-            WaitForSingleObject(ov.hEvent, INFINITE);
         } else {
             break;
         }
-        auto now = std::chrono::steady_clock::now();
-        // 이벤트가 오면 즉시 처리한다 (파일이 사라지기 전에 귀속해야 함). 비용은 폴더 캐시가 제한.
-        if (!pending.empty()) {
-            collector.on_files_changed(pending);
-            pending.clear();
-        }
-        if (opt.runtime_sec > 0 && now - started > std::chrono::seconds(opt.runtime_sec)) running = false;
+        if (opt.runtime_sec > 0 && std::chrono::steady_clock::now() - started > std::chrono::seconds(opt.runtime_sec))
+            running = false;
     }
-    if (!pending.empty()) collector.on_files_changed(pending);
-    CloseHandle(ov.hEvent);
-    CloseHandle(h);
+    for (auto &rw : roots) {
+        CancelIo(rw.dir);
+        WaitForSingleObject(rw.ev, INFINITE);
+        CloseHandle(rw.ev);
+        CloseHandle(rw.dir);
+    }
     return 0;
 }
 
@@ -649,13 +688,12 @@ int wmain(int argc, wchar_t **argv) {
     if (!cfg.log.empty()) opt.log_path = cfg.log;
     if (cfg.usage_detail == 1) opt.usage_detail = true;
     std::vector<std::wstring> excludes = cfg.excludes;
-    bool root_from_cli = false;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         auto next = [&]() -> std::wstring { return (i + 1 < argc) ? argv[++i] : L""; };
         if (a == L"--db") opt.db_path = next();
-        else if (a == L"--root") { opt.root = next(); root_from_cli = true; }
+        else if (a == L"--root") opt.roots.push_back(next()); // 반복 가능: 드라이브 단위 등 여러 루트
         else if (a == L"--config") { ++i; }
         else if (a == L"--usage-detail") opt.usage_detail = true;
         else if (a == L"--exclude") excludes.push_back(normalize_path_key(next()));
@@ -671,7 +709,7 @@ int wmain(int argc, wchar_t **argv) {
             return 0;
         }
     }
-    (void)root_from_cli;
+    if (opt.roots.empty() && !opt.root.empty()) opt.roots.push_back(opt.root);
     // 예외 경로가 하나도 없으면 Windows 기본 임시 디렉토리를 제외한다 (부담이 큰 잡음 경로)
     if (excludes.empty()) {
         for (const wchar_t *def : {L"%TEMP%", L"%TMP%", L"C:\\Windows\\Temp"})
@@ -702,7 +740,7 @@ int wmain(int argc, wchar_t **argv) {
         logf("cannot initialize tables");
         return 2;
     }
-    int rc = watch(collector, opt);
+    int rc = watch_all(collector, opt);
     if (db.close) db.close(db.db);
     logf("stopped (rc=%d)", rc);
     return rc;

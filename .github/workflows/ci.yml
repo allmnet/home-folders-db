@@ -36,3 +36,9 @@ jobs:
         run: |
           cmake -S native/core -B native/core/build -A x64
           cmake --build native/core/build --config Release
+
+      - name: Build C++ DB tool
+        shell: pwsh
+        run: |
+          cmake -S native/db -B native/db/build -A x64
+          cmake --build native/db/build --config Release

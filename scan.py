@@ -159,7 +159,8 @@ def vscode_extensions():
             if pkg.is_file():
                 try:
                     data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
-                    name = data.get("displayName") or data.get("name")
+                    disp = data.get("displayName") or ""
+                    name = disp if disp and "%" not in disp else (data.get("name") or disp)
                     publisher = data.get("publisher")
                     version = str(data.get("version") or "") or None
                 except (OSError, json.JSONDecodeError):
@@ -408,6 +409,35 @@ def regenerable_subdirs(top: Path):
             if depth + 1 <= 4:
                 keep.append(dname)
         dirnames[:] = keep
+    return out
+
+
+# ---------------------------------------------------------------- Home dot 폴더 하위 디렉터리
+DOT_CONTAINER_SEGMENTS = {"share", "state", "lib", "registry", "extensions", "install", "bin"}
+DOT_SKIP_ROOTS = {".ssh", ".azure", ".gnupg", ".aws", ".password-store", ".kube"}
+DOT_SUBDIR_MIN_SIZE = 1 * 1024 * 1024
+
+
+def dot_subdirs(top: Path):
+    """dot 폴더 안의 도구별 하위 디렉터리를 열거한다.
+
+    .local/share/<tool>, .vscode/extensions/<ext>, .cargo/registry/<...>
+    같은 컨테이너 아래는 한 단계 더 내려가 도구 단위로 기록한다.
+    """
+    out = []
+
+    def dirs_of(p):
+        try:
+            return [c for c in sorted(p.iterdir(), key=lambda x: x.name.lower())
+                    if c.is_dir() and not (os.lstat(c).st_file_attributes & REPARSE)]
+        except OSError:
+            return []
+
+    for child in dirs_of(top):
+        if child.name.lower() in DOT_CONTAINER_SEGMENTS or top.name.lower() in (".local", ".cargo"):
+            out.extend(dirs_of(child))
+        else:
+            out.append(child)
     return out
 
 
@@ -678,6 +708,71 @@ def main():
                     if not exists_note:
                         conn.execute("INSERT INTO folder_notes(folder_id,note,source,created_at) VALUES(?,?, 'scan_rule', ?)",
                                      (sfid, note_text, ts))
+                    conn.commit()
+
+            # Home dot 폴더 하위 디렉터리 (.cache/<tool>, .config/<app>, .vscode/extensions/<ext> 등)
+            if root_type == "home" and top.name.startswith(".") \
+                    and top.name.lower() not in DOT_SKIP_ROOTS and not is_rep:
+                for sub_path in dot_subdirs(top):
+                    sinfo = scan_folder(sub_path)
+                    if sinfo["size_bytes"] < DOT_SUBDIR_MIN_SIZE:
+                        continue
+                    spath = str(sub_path)
+                    seen_paths.add(spath.lower())
+                    print(f"  [dot-sub] {top.name}/{sub_path.name}: {sinfo['size_bytes']/1e6:.1f} MB", flush=True)
+                    slow = sub_path.name.lower()
+                    is_cache = any(k in slow for k in ("cache", "temp", "tmp", "log", "crash")) \
+                        or "\\cache\\" in spath.lower()
+                    skind = "cache" if is_cache else ("config" if top.name.lower() in (".config", ".local") else "dev_tool")
+                    saction = "cache_candidate" if is_cache else "keep"
+                    cur = conn.execute(
+                        "INSERT INTO folders(path,name,parent_path,root_type,size_bytes,file_count,dir_count,newest_mtime,oldest_mtime,"
+                        "sample_files,top_extensions,is_present,is_reparse,folder_kind,cleanup_action,first_seen_at,last_seen_at,scan_run_id)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT(path) DO UPDATE SET size_bytes=excluded.size_bytes,file_count=excluded.file_count,"
+                        "dir_count=excluded.dir_count,newest_mtime=excluded.newest_mtime,oldest_mtime=excluded.oldest_mtime,"
+                        "sample_files=excluded.sample_files,top_extensions=excluded.top_extensions,is_present=1,"
+                        "last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id RETURNING id",
+                        (spath, sub_path.name, str(top), "home_dot_subdir", sinfo["size_bytes"], sinfo["file_count"], sinfo["dir_count"],
+                         sinfo["newest_mtime"], sinfo["oldest_mtime"], json.dumps(sinfo["sample_files"], ensure_ascii=False),
+                         json.dumps(sinfo["top_extensions"], ensure_ascii=False), 1, 0,
+                         skind, saction, ts, ts, run_id))
+                    sfid = cur.fetchone()[0]
+                    conn.execute("DELETE FROM folder_programs WHERE folder_id=?", (sfid,))
+                    # 확장 폴더 등 install_location이 하위 폴더 자체인 경우
+                    for pid, p in list(prog_ids.items()):
+                        il = (p.get("install_location") or "").rstrip("\\").lower()
+                        if il and il == spath.lower():
+                            link(conn, sfid, pid, 95, "install_path", f"InstallLocation={p['install_location']}", ts)
+                    # 큐레이션 부분일치 패턴
+                    for r in known_rows:
+                        pat = r["pattern"].lower()
+                        if ":" not in pat and pat in spath.lower() and r["program_name"]:
+                            pid = ensure_program(conn, r["program_name"], publisher=r["publisher"], source="curated", ts=ts)
+                            if pid:
+                                prog_ids.setdefault(pid, {"name": r["program_name"]})
+                                link(conn, sfid, pid, 75, "curated", f"known_mapping pattern={r['pattern']}", ts)
+                            break
+                    # 이름 정규화 일치 (+ folder명이 프로그램명에 포함되는 경우, claude -> Claude Code)
+                    sub_norm = norm(sub_path.name)
+                    for pid in by_norm_name.get(sub_norm, []):
+                        link(conn, sfid, pid, 80, "name_match", f"folder='{sub_path.name}'", ts)
+                    # 접두 일치만 허용 (claude -> Claude Code). 'studio'가 Android Studio/Visual Studio에 걸리는 것 같은 오탐 방지
+                    if len(sub_norm) >= 6 and sub_norm not in ("cache", "temp", "share", "state", "registry", "toolchains", "studio"):
+                        for prog_norm, pids in by_norm_name.items():
+                            if prog_norm.startswith(sub_norm) and prog_norm != sub_norm:
+                                for pid in pids:
+                                    link(conn, sfid, pid, 75, "name_match", f"folder='{sub_path.name}' prefix of program='{prog_ids[pid]['name']}'", ts)
+                    # 아직 연결이 없으면 부모 dot 폴더의 프로그램을 상속한다 (예: .rustup/toolchains -> Rustup)
+                    # 단, .local/.config/.cache 같은 공용 컨테이너는 하위마다 주인이 다르므로 상속하지 않는다
+                    has_link = conn.execute("SELECT 1 FROM folder_programs WHERE folder_id=? LIMIT 1", (sfid,)).fetchone()
+                    if not has_link and top.name.lower() not in (".local", ".config", ".cache"):
+                        parent_prog = conn.execute(
+                            "SELECT program_id, confidence FROM folder_programs WHERE folder_id=?"
+                            " ORDER BY confidence DESC LIMIT 1", (fid,)).fetchone()
+                        if parent_prog:
+                            link(conn, sfid, parent_prog["program_id"], 65, "parent_inherit",
+                                 f"parent folder {top} (confidence={parent_prog['confidence']})", ts)
                     conn.commit()
 
     # 사라진 폴더 표시 (전제: 전체 스캔)

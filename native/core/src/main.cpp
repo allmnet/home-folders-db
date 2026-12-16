@@ -1,0 +1,546 @@
+// home-usage: 가벼운 파일 사용 추적기 (이벤트 구동 + SQLite 집계)
+//
+// 원리:
+//   ReadDirectoryChangesW 로 %USERPROFILE% 변경 이벤트를 받고(유휴 시 CPU 0),
+//   이벤트가 온 파일에 대해 Restart Manager 로 "이 파일을 쓰는 프로세스"를 찾아
+//   (프로그램, 폴더) 쌍당 한 행으로 program_folder_usage 에 UPSERT 한다.
+//
+//   기본:           최초 관찰 시점 1회만 저장 (ON CONFLICT DO NOTHING)
+//   --usage-detail: 같은 행의 last_seen_at 과 hits(관측 횟수)를 갱신
+//
+// 저부하:
+//   IDLE_PRIORITY_CLASS + EcoQoS(Power Throttling) + 배치 단위 처리/휴면
+//
+// 사용:
+//   home-usage.exe --db data\home_folders.db [--root %USERPROFILE%]
+//                  [--usage-detail] [--runtime 초] [--interval 초] [--verbose]
+
+#include <windows.h>
+
+// ------------------------------------------------------------------ Restart Manager 선언
+// 일부 Windows SDK 설치에는 rstrtmgr.h 가 빠져 있어 필요한 부분만 직접 선언한다
+// (rstrtmgr.lib 은 SDK 에 있고 rstrtmgr.dll 은 시스템에 있다).
+#define RM_MAX_APP_NAME 255
+#define RM_MAX_SVC_NAME 63
+#define RM_SESSION_KEY_LEN (RM_MAX_APP_NAME + RM_MAX_SVC_NAME)
+
+struct RM_UNIQUE_PROCESS {
+    DWORD dwProcessId;
+    FILETIME ProcessStartTime;
+};
+
+enum RM_APP_TYPE {
+    RmUnknownApp = 0,
+    RmMainWindow = 1,
+    RmOtherWindow = 2,
+    RmService = 3,
+    RmExplorer = 4,
+    RmConsole = 5,
+    RmCritical = 1000
+};
+
+struct RM_PROCESS_INFO {
+    RM_UNIQUE_PROCESS Process;
+    WCHAR strAppName[RM_MAX_APP_NAME + 1];
+    WCHAR strServiceShortName[RM_MAX_SVC_NAME + 1];
+    RM_APP_TYPE ApplicationType;
+    ULONG AppStatus;
+    DWORD TSSessionId;
+    BOOL bRestartable;
+};
+
+extern "C" {
+DWORD WINAPI RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlags, WCHAR strSessionKey[]);
+DWORD WINAPI RmRegisterResources(DWORD dwSessionHandle, UINT nFiles, LPCWSTR rgsFilenames[],
+                                UINT nApplications, RM_UNIQUE_PROCESS rgApplications[],
+                                UINT nServices, LPCWSTR rgsServiceNames[]);
+DWORD WINAPI RmGetList(DWORD dwSessionHandle, UINT *pnProcInfoNeeded, UINT *pnProcInfo,
+                       RM_PROCESS_INFO rgAffectedApps[], LPDWORD lpdwRebootReasons);
+DWORD WINAPI RmEndSession(DWORD dwSessionHandle);
+}
+static constexpr DWORD RmRebootReasonNone_ = 0;
+
+#include <algorithm>
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+#include <map>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// ------------------------------------------------------------------ SQLite (winsqlite3.dll 동적 로드, 링크 의존성 없음)
+struct sqlite3;
+struct sqlite3_stmt;
+using sqlite_destructor = void (*)(void *);
+
+static constexpr int SQLITE_OK_ = 0;
+static constexpr int SQLITE_ROW_ = 100;
+static constexpr int SQLITE_DONE_ = 101;
+static constexpr int SQLITE_OPEN_READWRITE_ = 0x00000002;
+static constexpr int SQLITE_OPEN_CREATE_ = 0x00000004;
+static sqlite_destructor SQLITE_TRANSIENT_ = reinterpret_cast<sqlite_destructor>(-1);
+
+static void log_line(const std::string &s) { std::fprintf(stderr, "%s\n", s.c_str()); }
+
+static void logf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', stderr);
+}
+
+struct Sqlite {
+    HMODULE lib = nullptr;
+    sqlite3 *db = nullptr;
+
+    int (*open_v2)(const char *, sqlite3 **, int, const char *) = nullptr;
+    int (*close)(sqlite3 *) = nullptr;
+    int (*prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **) = nullptr;
+    int (*bind_text)(sqlite3_stmt *, int, const char *, int, sqlite_destructor) = nullptr;
+    int (*bind_int64)(sqlite3_stmt *, int, long long) = nullptr;
+    int (*step)(sqlite3_stmt *) = nullptr;
+    int (*finalize)(sqlite3_stmt *) = nullptr;
+    int (*exec)(sqlite3 *, const char *, int (*)(void *, int, char **, char **), void *, char **) = nullptr;
+    const char *(*errmsg)(sqlite3 *) = nullptr;
+    long long (*last_insert_rowid)(sqlite3 *) = nullptr;
+    int (*busy_timeout)(sqlite3 *, int) = nullptr;
+    long long (*column_int64)(sqlite3_stmt *, int) = nullptr;
+    const unsigned char *(*column_text)(sqlite3_stmt *, int) = nullptr;
+
+    template <typename T>
+    T load(const char *name) {
+        return reinterpret_cast<T>(GetProcAddress(lib, name));
+    }
+
+    static std::string to_utf8(const std::wstring &w) {
+        if (w.empty()) return {};
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+        std::string s(n, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+        return s;
+    }
+
+    static std::wstring from_utf8(const char *s) {
+        if (!s) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+        std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
+        return w;
+    }
+
+    bool open(const std::wstring &path) {
+        lib = LoadLibraryW(L"winsqlite3.dll");
+        if (!lib) return false;
+        open_v2 = load<decltype(open_v2)>("sqlite3_open_v2");
+        close = load<decltype(close)>("sqlite3_close");
+        prepare_v2 = load<decltype(prepare_v2)>("sqlite3_prepare_v2");
+        bind_text = load<decltype(bind_text)>("sqlite3_bind_text");
+        bind_int64 = load<decltype(bind_int64)>("sqlite3_bind_int64");
+        step = load<decltype(step)>("sqlite3_step");
+        finalize = load<decltype(finalize)>("sqlite3_finalize");
+        exec = load<decltype(exec)>("sqlite3_exec");
+        errmsg = load<decltype(errmsg)>("sqlite3_errmsg");
+        last_insert_rowid = load<decltype(last_insert_rowid)>("sqlite3_last_insert_rowid");
+        busy_timeout = load<decltype(busy_timeout)>("sqlite3_busy_timeout");
+        column_int64 = load<decltype(column_int64)>("sqlite3_column_int64");
+        column_text = load<decltype(column_text)>("sqlite3_column_text");
+        if (!open_v2 || !prepare_v2 || !step || !finalize || !column_int64 || !column_text) return false;
+        std::string utf8 = to_utf8(path);
+        if (open_v2(utf8.c_str(), &db, SQLITE_OPEN_READWRITE_ | SQLITE_OPEN_CREATE_, nullptr) != SQLITE_OK_) return false;
+        if (busy_timeout) busy_timeout(db, 3000);
+        run("PRAGMA journal_mode=WAL;");
+        return true;
+    }
+
+    bool run(const char *sql) {
+        char *err = nullptr;
+        int rc = exec(db, sql, nullptr, nullptr, &err);
+        if (err) {
+            log_line(std::string("sqlite error: ") + err);
+            LocalFree(err);
+        }
+        return rc == SQLITE_OK_;
+    }
+};
+
+// ------------------------------------------------------------------ 공용 유틸
+static bool g_verbose = false;
+
+// 파이썬과 같은 로컬 ISO(콜론 오프셋) 형식의 타임스탬프
+static std::string now_iso() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    TIME_ZONE_INFORMATION tzi{};
+    DWORD r = GetTimeZoneInformation(&tzi);
+    int bias = tzi.Bias + (r == TIME_ZONE_ID_DAYLIGHT ? tzi.DaylightBias : tzi.StandardBias);
+    int off = -bias; // 분 단위, 동쪽이 +
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d%+03d:%02d",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, off / 60, std::abs(off % 60));
+    return buf;
+}
+
+static std::wstring lower_w(std::wstring s) {
+    if (!s.empty()) CharLowerBuffW(s.data(), (DWORD)s.size());
+    return s;
+}
+
+static std::wstring exe_of_process(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    wchar_t path[MAX_PATH * 2];
+    DWORD size = sizeof(path) / sizeof(path[0]);
+    std::wstring result;
+    if (QueryFullProcessImageNameW(h, 0, path, &size)) result.assign(path, size);
+    CloseHandle(h);
+    return result;
+}
+
+static std::wstring basename_of(const std::wstring &path) {
+    size_t pos = path.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? path : path.substr(pos + 1);
+}
+
+// ------------------------------------------------------------------ Restart Manager: 이 파일을 쓰는 프로세스
+static std::vector<std::wstring> processes_using(const std::wstring &file) {
+    std::vector<std::wstring> out;
+    DWORD session = 0;
+    wchar_t key[RM_SESSION_KEY_LEN + 1] = {};
+    DWORD rc = RmStartSession(&session, 0, key);
+    if (rc != ERROR_SUCCESS) {
+        if (g_verbose) logf("[rm] RmStartSession rc=%lu", rc);
+        return out;
+    }
+    const wchar_t *files[] = {file.c_str()};
+    rc = RmRegisterResources(session, 1, files, 0, nullptr, 0, nullptr);
+    if (rc == ERROR_SUCCESS) {
+        UINT needed = 0, count = 0;
+        DWORD reason = RmRebootReasonNone_;
+        rc = RmGetList(session, &needed, &count, nullptr, &reason);
+        if (g_verbose) logf("[rm] first RmGetList rc=%lu needed=%u", rc, needed);
+        if (rc == ERROR_MORE_DATA && needed > 0) {
+            std::vector<RM_PROCESS_INFO> info(needed);
+            count = needed;
+            rc = RmGetList(session, &needed, &count, info.data(), &reason);
+            if (g_verbose) logf("[rm] second RmGetList rc=%lu count=%u", rc, count);
+            if (rc == ERROR_SUCCESS) {
+                for (UINT i = 0; i < count; ++i) {
+                    std::wstring exe = exe_of_process(info[i].Process.dwProcessId);
+                    std::wstring name = exe.empty() ? std::wstring(info[i].strAppName) : basename_of(exe);
+                    if (g_verbose) logf("[rm] pid=%lu name=%ls", info[i].Process.dwProcessId, name.c_str());
+                    if (!name.empty()) out.push_back(name);
+                }
+            }
+        }
+    } else if (g_verbose) {
+        logf("[rm] RmRegisterResources rc=%lu (%ls)", rc, file.c_str());
+    }
+    RmEndSession(session);
+    return out;
+}
+
+// ------------------------------------------------------------------ 실행 설정
+struct Options {
+    std::wstring db_path = L"data\\home_folders.db";
+    std::wstring root;             // 기본 %USERPROFILE%
+    bool usage_detail = false;
+    int runtime_sec = 0;          // 0 = 계속 실행
+    int interval_sec = 10;       // 배치 주기
+    int attribution_ttl_sec = 120;
+};
+
+// ------------------------------------------------------------------ 수집기
+struct FolderRow {
+    long long id;
+    std::wstring path_low;
+};
+
+class UsageCollector {
+public:
+    UsageCollector(Sqlite &db, const Options &opt) : db_(db), opt_(opt) {}
+
+    bool init() {
+        if (!db_.run(
+                "CREATE TABLE IF NOT EXISTS program_folder_usage ("
+                " program_id INTEGER NOT NULL, folder_id INTEGER NOT NULL,"
+                " first_seen_at TEXT NOT NULL, last_seen_at TEXT, hits INTEGER NOT NULL DEFAULT 0,"
+                " PRIMARY KEY (program_id, folder_id));"))
+            return false;
+        reload_folders();
+        return true;
+    }
+
+    void reload_folders() {
+        folders_.clear();
+        sqlite3_stmt *st = nullptr;
+        if (db_.prepare_v2(db_.db, "SELECT id, path FROM folders WHERE is_present=1", -1, &st, nullptr) == SQLITE_OK_) {
+            while (db_.step(st) == SQLITE_ROW_) {
+                FolderRow row{db_.column_int64(st, 0), {}};
+                row.path_low = lower_w(Sqlite::from_utf8(reinterpret_cast<const char *>(db_.column_text(st, 1))));
+                folders_.push_back(std::move(row));
+            }
+            db_.finalize(st);
+        }
+        std::sort(folders_.begin(), folders_.end(),
+                  [](const FolderRow &a, const FolderRow &b) { return a.path_low.size() > b.path_low.size(); });
+        last_folder_reload_ = std::chrono::steady_clock::now();
+        if (g_verbose) {
+            size_t zero = 0;
+            for (auto &f : folders_) zero += (f.id == 0);
+            logf("[folders] loaded=%zu zero_ids=%zu first=%lld", folders_.size(), zero,
+                 folders_.empty() ? -1 : folders_.front().id);
+        }
+    }
+
+    // 변경된 파일 -> 가장 긴 접두 폴더
+    const FolderRow *match_folder(const std::wstring &file_low) {
+        auto now = std::chrono::steady_clock::now();
+        if (folders_.empty() || now - last_folder_reload_ > std::chrono::minutes(10)) reload_folders();
+        for (auto &f : folders_) {
+            const auto &p = f.path_low;
+            if (p.empty() || file_low.size() < p.size()) continue;
+            if (file_low.compare(0, p.size(), p) == 0 &&
+                (file_low.size() == p.size() || file_low[p.size()] == L'\\' || file_low[p.size()] == L'/'))
+                return &f;
+        }
+        return nullptr;
+    }
+
+    void set_self_db_path(const std::wstring &db_path) {
+        wchar_t full[MAX_PATH * 2];
+        DWORD n = GetFullPathNameW(db_path.c_str(), MAX_PATH * 2, full, nullptr);
+        self_db_low_ = n > 0 ? lower_w(std::wstring(full, n)) : lower_w(db_path);
+    }
+
+    void on_files_changed(const std::set<std::wstring> &files) {
+        // 폴더별로 묶는다 (같은 폴더는 보통 같은 프로그램이 사용)
+        std::map<long long, std::vector<std::wstring>> folder_files;
+        for (auto &file : files) {
+            std::wstring low = lower_w(file);
+            // 수집기 자신의 DB/로그 쓰기는 무시 (자기 이벤트로 자기 폴더를 사용 중이라고 기록하지 않도록)
+            if (!self_db_low_.empty() && low.compare(0, self_db_low_.size(), self_db_low_) == 0) continue;
+            const FolderRow *f = match_folder(low);
+            if (f) {
+                if (g_verbose && folder_files.find(f->id) == folder_files.end())
+                    logf("[match] %ls -> folder id=%lld %ls", file.c_str(), f->id, f->path_low.c_str());
+                folder_files[f->id].push_back(file);
+            }
+        }
+        std::map<long long, std::set<std::wstring>> folder_programs;
+        for (auto &[folder_id, paths] : folder_files) {
+            auto now = std::chrono::steady_clock::now();
+            auto it = attrib_cache_.find(folder_id);
+            bool cache_valid = it != attrib_cache_.end() &&
+                               now - it->second.at < std::chrono::seconds(opt_.attribution_ttl_sec);
+            if (cache_valid) {
+                for (auto &p : it->second.programs) folder_programs[folder_id].insert(p);
+                continue;
+            }
+            // 비용 제한: 폴더당 최대 3개 파일만 귀속 시도 (Restart Manager 호출은 수 ms)
+            std::set<std::wstring> names;
+            int tries = 0;
+            for (auto &path : paths) {
+                if (tries++ >= 3 || !names.empty()) break;
+                for (auto &n : processes_using(path)) names.insert(n);
+            }
+            if (!names.empty()) {
+                attrib_cache_[folder_id] = {now, names};
+                for (auto &n : names) folder_programs[folder_id].insert(n);
+            } else if (it != attrib_cache_.end()) {
+                // 파일이 이미 삭제된 경우 등: 같은 폴더의 직전 귀속을 재사용
+                for (auto &p : it->second.programs) folder_programs[folder_id].insert(p);
+            } else if (g_verbose) {
+                logf("[use] no attribution for folder_id=%lld (%zu files)", folder_id, paths.size());
+            }
+        }
+        if (folder_programs.empty()) return;
+        std::string ts = now_iso();
+        size_t recorded = 0;
+        for (auto &[folder_id, programs] : folder_programs)
+            for (auto &prog : programs) {
+                long long pid = ensure_program(prog, ts);
+                if (pid > 0 && record_usage(pid, folder_id, ts)) ++recorded;
+            }
+        if (g_verbose) logf("[use] %zu folder(s), %zu record(s)", folder_programs.size(), recorded);
+    }
+
+private:
+    long long ensure_program(const std::wstring &exe_name, const std::string &ts) {
+        std::string name = Sqlite::to_utf8(exe_name);
+        auto it = program_ids_.find(name);
+        if (it != program_ids_.end()) return it->second;
+        long long id = -1;
+        sqlite3_stmt *st = nullptr;
+        if (db_.prepare_v2(db_.db, "SELECT id FROM programs WHERE name=? ORDER BY id LIMIT 1", -1, &st, nullptr) == SQLITE_OK_) {
+            db_.bind_text(st, 1, name.c_str(), (int)name.size(), SQLITE_TRANSIENT_);
+            if (db_.step(st) == SQLITE_ROW_) id = db_.column_int64(st, 0);
+            db_.finalize(st);
+        }
+        if (id < 0 &&
+            db_.prepare_v2(db_.db, "INSERT INTO programs(name,source,first_seen_at,last_seen_at) VALUES(?, 'process_path', ?, ?)",
+                           -1, &st, nullptr) == SQLITE_OK_) {
+            db_.bind_text(st, 1, name.c_str(), (int)name.size(), SQLITE_TRANSIENT_);
+            db_.bind_text(st, 2, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+            db_.bind_text(st, 3, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+            if (db_.step(st) == SQLITE_DONE_) id = db_.last_insert_rowid(db_.db);
+            db_.finalize(st);
+        }
+        if (id > 0) program_ids_[name] = id;
+        return id;
+    }
+
+    bool record_usage(long long program_id, long long folder_id, const std::string &ts) {
+        sqlite3_stmt *st = nullptr;
+        const char *sql = opt_.usage_detail
+            ? "INSERT INTO program_folder_usage(program_id,folder_id,first_seen_at,last_seen_at,hits)"
+              " VALUES(?,?,?,?,1) ON CONFLICT(program_id,folder_id)"
+              " DO UPDATE SET last_seen_at=excluded.last_seen_at, hits=hits+1"
+            : "INSERT INTO program_folder_usage(program_id,folder_id,first_seen_at) VALUES(?,?,?)"
+              " ON CONFLICT(program_id,folder_id) DO NOTHING";
+        int rc = db_.prepare_v2(db_.db, sql, -1, &st, nullptr);
+        if (rc != SQLITE_OK_) {
+            if (g_verbose) logf("[usage] prepare rc=%d err=%s", rc, db_.errmsg ? db_.errmsg(db_.db) : "?");
+            return false;
+        }
+        db_.bind_int64(st, 1, program_id);
+        db_.bind_int64(st, 2, folder_id);
+        db_.bind_text(st, 3, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+        if (opt_.usage_detail) db_.bind_text(st, 4, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+        int src = db_.step(st);
+        if (src != SQLITE_DONE_ && g_verbose)
+            logf("[usage] step rc=%d err=%s (pid=%lld fid=%lld)", src, db_.errmsg ? db_.errmsg(db_.db) : "?", program_id, folder_id);
+        db_.finalize(st);
+        return src == SQLITE_DONE_;
+    }
+
+    struct CacheEntry {
+        std::chrono::steady_clock::time_point at;
+        std::set<std::wstring> programs;
+    };
+
+    Sqlite &db_;
+    const Options &opt_;
+    std::vector<FolderRow> folders_;
+    std::wstring self_db_low_;
+    std::chrono::steady_clock::time_point last_folder_reload_{};
+    std::unordered_map<std::string, long long> program_ids_;
+    std::unordered_map<long long, CacheEntry> attrib_cache_;
+};
+
+// ------------------------------------------------------------------ 저부하 설정
+static void apply_low_priority() {
+    SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+}
+
+// ------------------------------------------------------------------ 감시 루프
+static int watch(UsageCollector &collector, const Options &opt) {
+    HANDLE h = CreateFileW(opt.root.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        logf("cannot open watch root (%lu)", GetLastError());
+        return 1;
+    }
+    const DWORD flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+    std::vector<BYTE> buffer(64 * 1024);
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+    auto started = std::chrono::steady_clock::now();
+    bool running = true;
+    std::set<std::wstring> pending;
+    logf("watching %ls (usage_detail=%s, interval=%ds)", opt.root.c_str(), opt.usage_detail ? "on" : "off", opt.interval_sec);
+
+    while (running) {
+        ResetEvent(ov.hEvent);
+        if (!ReadDirectoryChangesW(h, buffer.data(), (DWORD)buffer.size(), TRUE, flags, nullptr, &ov, nullptr)) {
+            if (GetLastError() != ERROR_IO_PENDING) break;
+        }
+        DWORD w = WaitForSingleObject(ov.hEvent, (DWORD)opt.interval_sec * 1000);
+        if (w == WAIT_OBJECT_0) {
+            DWORD bytes = 0;
+            if (!GetOverlappedResult(h, &ov, &bytes, FALSE)) break;
+            if (bytes == 0) {
+                logf("buffer overflow: events lost, rescanning is recommended");
+            } else {
+                BYTE *p = buffer.data();
+                for (;;) {
+                    auto *fni = reinterpret_cast<FILE_NOTIFY_INFORMATION *>(p);
+                    pending.insert(opt.root + L"\\" + std::wstring(fni->FileName, fni->FileNameLength / sizeof(WCHAR)));
+                    if (fni->NextEntryOffset == 0) break;
+                    p += fni->NextEntryOffset;
+                }
+            }
+        } else if (w == WAIT_TIMEOUT) {
+            CancelIo(h);
+            WaitForSingleObject(ov.hEvent, INFINITE);
+        } else {
+            break;
+        }
+        auto now = std::chrono::steady_clock::now();
+        // 이벤트가 오면 즉시 처리한다 (파일이 사라지기 전에 귀속해야 함). 비용은 폴더 캐시가 제한.
+        if (!pending.empty()) {
+            collector.on_files_changed(pending);
+            pending.clear();
+        }
+        if (opt.runtime_sec > 0 && now - started > std::chrono::seconds(opt.runtime_sec)) running = false;
+    }
+    if (!pending.empty()) collector.on_files_changed(pending);
+    CloseHandle(ov.hEvent);
+    CloseHandle(h);
+    return 0;
+}
+
+// ------------------------------------------------------------------ main
+int wmain(int argc, wchar_t **argv) {
+    Options opt;
+    wchar_t home[MAX_PATH];
+    DWORD home_len = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+    if (home_len > 0 && home_len < MAX_PATH) opt.root = home;
+
+    for (int i = 1; i < argc; ++i) {
+        std::wstring a = argv[i];
+        auto next = [&]() -> std::wstring { return (i + 1 < argc) ? argv[++i] : L""; };
+        if (a == L"--db") opt.db_path = next();
+        else if (a == L"--root") opt.root = next();
+        else if (a == L"--usage-detail") opt.usage_detail = true;
+        else if (a == L"--runtime") opt.runtime_sec = _wtoi(next().c_str());
+        else if (a == L"--interval") opt.interval_sec = (std::max)(1, (int)_wtoi(next().c_str()));
+        else if (a == L"--verbose") g_verbose = true;
+        else if (a == L"--help" || a == L"-h") {
+            std::fwprintf(stdout, L"home-usage --db <db> [--root <dir>] [--usage-detail] [--runtime sec] [--interval sec] [--verbose]\n");
+            return 0;
+        }
+    }
+    if (opt.root.empty()) {
+        logf("USERPROFILE not set; pass --root");
+        return 2;
+    }
+
+    apply_low_priority();
+    Sqlite db;
+    if (!db.open(opt.db_path)) {
+        logf("cannot open database");
+        return 2;
+    }
+    UsageCollector collector(db, opt);
+    collector.set_self_db_path(opt.db_path);
+    if (!collector.init()) {
+        logf("cannot initialize tables");
+        return 2;
+    }
+    int rc = watch(collector, opt);
+    if (db.close) db.close(db.db);
+    logf("stopped (rc=%d)", rc);
+    return rc;
+}

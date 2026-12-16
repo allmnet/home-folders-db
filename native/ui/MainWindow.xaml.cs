@@ -1,0 +1,268 @@
+using Microsoft.Data.Sqlite;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+
+namespace HomeCleanupUi;
+
+public class FolderItem
+{
+    public long Id { get; init; }
+    public string Path { get; init; } = "";
+    public string Name { get; init; } = "";
+    public string RootType { get; init; } = "";
+    public long SizeBytes { get; init; }
+    public string? BestProgram { get; init; }
+    public long? BestConfidence { get; init; }
+    public string? LastUsedAt { get; init; }
+    public string? FirstUsedAt { get; init; }
+    public long? Hits { get; init; }
+    public string? NewestMtime { get; init; }
+    public string FolderKind { get; init; } = "";
+    public string CleanupAction { get; init; } = "";
+    public bool InUseNow { get; init; }
+    public string? InUseBy { get; init; }
+    public string? OrphanTier { get; init; }
+    public string? OrphanReasons { get; init; }
+
+    public string SizeHuman => Human(SizeBytes);
+    public string LastActivity => (LastUsedAt ?? NewestMtime ?? "-")[..Math.Min(16, (LastUsedAt ?? NewestMtime ?? "-").Length)];
+
+    public static string Human(long n)
+    {
+        string[] units = { "B", "KB", "MB", "GB", "TB" };
+        double v = n;
+        int i = 0;
+        while (v >= 1024 && i < units.Length - 1) { v /= 1024; i++; }
+        return i == 0 ? $"{n} B" : $"{v:0.0} {units[i]}";
+    }
+}
+
+public partial class MainWindow : Window
+{
+    private static readonly string Home =
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+    private readonly ObservableCollection<FolderItem> _view = new();
+    private List<FolderItem> _all = new();
+    private string _dbPath = "";
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        _dbPath = FindDb();
+        TbDbPath.Text = _dbPath;
+        Grid.ItemsSource = _view;
+        LoadData();
+    }
+
+    private static string FindDb()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
+        {
+            string candidate = System.IO.Path.Combine(dir.FullName, "data", "home_folders.db");
+            if (File.Exists(candidate)) return candidate;
+        }
+        return System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "home-folders-db", "home_folders.db");
+    }
+
+    private SqliteConnection OpenDb() =>
+        new SqliteConnection($"Data Source={_dbPath};Mode=ReadWrite;");
+
+    private void LoadData()
+    {
+        _all = new List<FolderItem>();
+        if (!File.Exists(_dbPath))
+        {
+            TbStatus.Text = $"DB가 없습니다: {_dbPath}";
+            ApplyFilters();
+            return;
+        }
+        using var conn = OpenDb();
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT f.id, f.path, f.name, f.root_type, f.size_bytes, f.newest_mtime,
+                   f.folder_kind, f.cleanup_action, f.in_use_now, f.in_use_by,
+                   (SELECT p.name FROM folder_programs fp JOIN programs p ON p.id = fp.program_id
+                     WHERE fp.folder_id = f.id ORDER BY fp.confidence DESC LIMIT 1) AS best_program,
+                   (SELECT fp.confidence FROM folder_programs fp
+                     WHERE fp.folder_id = f.id ORDER BY fp.confidence DESC LIMIT 1) AS best_confidence,
+                   (SELECT max(u.last_seen_at) FROM program_folder_usage u WHERE u.folder_id = f.id) AS last_used_at,
+                   (SELECT min(u.first_seen_at) FROM program_folder_usage u WHERE u.folder_id = f.id) AS first_used_at,
+                   (SELECT sum(u.hits) FROM program_folder_usage u WHERE u.folder_id = f.id) AS hits,
+                   fl.orphan_tier, fl.reasons_kr
+            FROM folders f
+            LEFT JOIN folder_flags fl ON fl.folder_id = f.id
+            WHERE f.is_present = 1
+            ORDER BY f.size_bytes DESC
+            """;
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            _all.Add(new FolderItem
+            {
+                Id = reader.GetInt64(0),
+                Path = reader.GetString(1),
+                Name = reader.GetString(2),
+                RootType = reader.GetString(3),
+                SizeBytes = reader.GetInt64(4),
+                NewestMtime = reader.IsDBNull(5) ? null : reader.GetString(5),
+                FolderKind = reader.IsDBNull(6) ? "" : reader.GetString(6),
+                CleanupAction = reader.IsDBNull(7) ? "" : reader.GetString(7),
+                InUseNow = !reader.IsDBNull(8) && reader.GetInt64(8) != 0,
+                InUseBy = reader.IsDBNull(9) ? null : reader.GetString(9),
+                BestProgram = reader.IsDBNull(10) ? null : reader.GetString(10),
+                BestConfidence = reader.IsDBNull(11) ? null : reader.GetInt64(11),
+                LastUsedAt = reader.IsDBNull(12) ? null : reader.GetString(12),
+                FirstUsedAt = reader.IsDBNull(13) ? null : reader.GetString(13),
+                Hits = reader.IsDBNull(14) ? null : reader.GetInt64(14),
+                OrphanTier = reader.IsDBNull(15) ? null : reader.GetString(15),
+                OrphanReasons = reader.IsDBNull(16) ? null : reader.GetString(16),
+            });
+        }
+        TbStatus.Text = $"폴더 {_all.Count}개 로드됨";
+        ApplyFilters();
+    }
+
+    private void ApplyFilters()
+    {
+        IEnumerable<FolderItem> q = _all;
+        if (CbExcludeInUse.IsChecked == true) q = q.Where(i => !i.InUseNow);
+        if (CbOrphanOnly.IsChecked == true) q = q.Where(i => i.OrphanTier != null);
+        if (CbStale.IsChecked == true && int.TryParse(TbDays.Text, out int days))
+        {
+            string cutoff = DateTime.Now.AddDays(-days).ToString("yyyy-MM-dd");
+            q = q.Where(i => string.CompareOrdinal(i.LastActivity, cutoff) < 0);
+        }
+        if (long.TryParse(TbMinMb.Text, out long minMb))
+            q = q.Where(i => i.SizeBytes >= minMb * 1024 * 1024);
+        string search = TbSearch.Text.Trim();
+        if (search.Length > 0)
+            q = q.Where(i => i.Path.Contains(search, StringComparison.OrdinalIgnoreCase)
+                          || (i.BestProgram ?? "").Contains(search, StringComparison.OrdinalIgnoreCase));
+        var list = q.ToList();
+        _view.Clear();
+        foreach (var item in list) _view.Add(item);
+        TbStatus.Text = $"{list.Count}개 표시 / 전체 {_all.Count}개 · 합계 {FolderItem.Human(list.Sum(i => i.SizeBytes))}";
+    }
+
+    private void Filter_Changed(object sender, RoutedEventArgs e) => ApplyFilters();
+
+    private void Refresh_Click(object sender, RoutedEventArgs e)
+    {
+        _dbPath = TbDbPath.Text.Trim();
+        LoadData();
+    }
+
+    private void Grid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (Grid.SelectedItem is not FolderItem it) { TbDetails.Text = ""; return; }
+        TbDetails.Text =
+            $"경로: {it.Path}\n" +
+            $"프로그램: {it.BestProgram ?? "(미연결)"} (신뢰도 {it.BestConfidence?.ToString() ?? "-"})\n" +
+            $"최초 사용: {it.FirstUsedAt ?? "-"} / 마지막 사용: {it.LastUsedAt ?? "-"} / HIT {it.Hits?.ToString() ?? "-"}\n" +
+            $"사용중: {(it.InUseNow ? it.InUseBy : "아니오")}\n" +
+            $"판정: {it.OrphanTier ?? "-"} {(it.OrphanReasons is null ? "" : "— " + it.OrphanReasons)}";
+    }
+
+    private void Grid_MouseDoubleClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (Grid.SelectedItem is FolderItem it && Directory.Exists(it.Path))
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{it.Path}\"") { UseShellExecute = true });
+    }
+
+    private void DeleteSelected_Click(object sender, RoutedEventArgs e)
+    {
+        var items = Grid.SelectedItems.Cast<FolderItem>().ToList();
+        var blocked = items.Where(i => i.InUseNow).ToList();
+        var targets = items.Where(i => !i.InUseNow).ToList();
+        if (targets.Count == 0)
+        {
+            TbStatus.Text = blocked.Count > 0 ? "선택 항목이 모두 사용 중이라 보낼 수 없습니다" : "선택된 항목이 없습니다";
+            return;
+        }
+        var ok = MessageBox.Show(
+            $"{targets.Count}개 항목 ({FolderItem.Human(targets.Sum(i => i.SizeBytes))})을 휴지통으로 보낼까요?\n" +
+            "휴지통에서 복원할 수 있습니다.",
+            "확인", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (ok != MessageBoxResult.Yes) return;
+
+        int done = 0;
+        var errors = new List<string>();
+        using var conn = OpenDb();
+        conn.Open();
+        foreach (var it in targets)
+        {
+            if (!it.Path.StartsWith(Home, StringComparison.OrdinalIgnoreCase))
+            {
+                errors.Add($"{it.Path} (허용 범위 밖)");
+                continue;
+            }
+            try
+            {
+                if (Directory.Exists(it.Path)) Recycle(it.Path, isDir: true);
+                else if (File.Exists(it.Path)) Recycle(it.Path, isDir: false);
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE folders SET is_present = 0 WHERE id = $id;
+                    INSERT INTO folder_notes(folder_id, note, source, created_at)
+                    VALUES($id, 'UI에서 휴지통으로 보냄', 'ai', datetime('now','localtime'));
+                    """;
+                cmd.Parameters.AddWithValue("$id", it.Id);
+                cmd.ExecuteNonQuery();
+                done++;
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{it.Path}: {ex.Message}");
+            }
+        }
+        TbStatus.Text = $"휴지통으로 보냄 {done}개" +
+                        (errors.Count > 0 ? $" · 실패 {errors.Count}개 ({errors[0]})" : "");
+        LoadData();
+    }
+
+    // ------------------------------------------------------------------ 휴지통 (SHFileOperation)
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHFILEOPSTRUCT
+    {
+        public IntPtr hwnd;
+        public uint wFunc;
+        public string pFrom;
+        public string pTo;
+        public ushort fFlags;
+        public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public string lpszProgressTitle;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+
+    private const uint FO_DELETE = 3;
+    private const ushort FOF_ALLOWUNDO = 0x40;
+    private const ushort FOF_NOCONFIRMATION = 0x10;
+    private const ushort FOF_SILENT = 0x4;
+    private const ushort FOF_NOERRORUI = 0x400;
+
+    private static void Recycle(string path, bool isDir)
+    {
+        var op = new SHFILEOPSTRUCT
+        {
+            wFunc = FO_DELETE,
+            pFrom = path + "\0\0", // 이중 널 종료 필수
+            fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        };
+        int rc = SHFileOperation(ref op);
+        if (rc != 0) throw new IOException($"휴지통 이동 실패 (code {rc})");
+        _ = isDir;
+    }
+}

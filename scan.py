@@ -871,6 +871,18 @@ def main():
         (run_id,))
     conn.commit()
 
+    # 삭제 후보 판정을 한 곳(orphan_candidates)에서 계산해 캐시한다 (UI/CLI 공용)
+    try:
+        import db_query as dq
+        conn.execute("DELETE FROM folder_flags")
+        for o in dq.orphan_candidates(conn):
+            conn.execute(
+                "INSERT INTO folder_flags(folder_id,orphan_tier,reasons_kr,updated_at) VALUES(?,?,?,?)",
+                (o["folder_id"], o["tier"], " | ".join(o["reasons_kr"]), ts))
+        conn.commit()
+    except Exception as e:  # 판정 캐시는 스캔 본체를 실패시키지 않는다
+        print(f"[flags] warning: {e}", flush=True)
+
     rebuild_fts(conn)
     fcount = conn.execute("SELECT count(*) FROM folders WHERE is_present=1").fetchone()[0]
     conn.execute("UPDATE scan_runs SET finished_at=?, folder_count=?, status='done' WHERE id=?", (now_iso(), fcount, run_id))

@@ -14,6 +14,11 @@ __pycache__/
 *.py[cod]
 .venv/
 
+# 네이티브 빌드 산출물
+native/core/build/
+native/ui/bin/
+native/ui/obj/
+
 # 기타
 .env
 .DS_Store

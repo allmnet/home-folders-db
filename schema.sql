@@ -155,6 +155,14 @@ CREATE TABLE IF NOT EXISTS program_folder_usage (
     PRIMARY KEY (program_id, folder_id)
 );
 
+-- 스캔 시 계산한 삭제 후보 판정 캐시 (UI/CLI가 같은 결과를 조회하도록)
+CREATE TABLE IF NOT EXISTS folder_flags (
+    folder_id   INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+    orphan_tier TEXT,              -- orphan_high | orphan_review
+    reasons_kr  TEXT,
+    updated_at  TEXT NOT NULL
+);
+
 -- ---------------------------------------------------------------- Tistory 연결
 -- 한 행 = 이 DB 의 한 엔트리를 Tistory 글 하나로 발행한 기록
 -- mode: index(전체 지도 글 1개) | folder(폴더별 글) | program(프로그램별 글)

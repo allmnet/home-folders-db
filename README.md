@@ -1,0 +1,145 @@
+# home-folders-db
+
+**Which program created this folder?** — A local SQLite database that maps every
+top-level folder under your home directory and `AppData\Local|Roaming|LocalLow`
+to the program that created it, with evidence and a confidence score — plus an
+MCP server so an AI assistant can answer "what is this folder, and can I delete it?"
+without guessing.
+
+Windows의 Home 폴더와 `AppData` 아래 폴더들이 **어느 프로그램이 만들었는지**,
+얼마나 큰지, 지워도 되는지 근거와 함께 기록하는 SQLite DB + MCP 서버 + CLI 도구다.
+이 레포는 코드와 스키마, 큐레이션 지식(일반 매핑)만 공개한다. **실제 DB 파일과
+로컬 전용 매핑은 `.gitignore`로 제외**되며, 각자 자기 PC에서 스캔해 만든다.
+
+## Why
+
+AppData에는 설치한 프로그램 수만큼 이름만 봐서는 정체를 알 수 없는 폴더가 쌓인다
+(`@opencodedesktop-updater`, `comgr`, `hex`, `ms-playwright` …).
+폴더를 지우기 전에 필요한 건 "이 폴더를 만든 프로그램"과 "삭제해도 재생성되는가"이다.
+이 프로젝트는 그 판단을 추측이 아니라 **증거**로 기록한다:
+
+- 레지스트리 Uninstall 키의 `InstallLocation` 과 폴더 경로의 포함 관계
+- 폴더 안 `.exe`의 PE 버전 정보 (`ProductName`, `CompanyName`)
+- 스캔 시점에 실행 중이던 프로세스의 exe 경로
+- 사람이/AI가 조사해서 쌓는 큐레이션 매핑 (`known_mappings.py`)
+
+모든 연결에는 `confidence`(0–100)와 `evidence`(근거 문자열)가 붙는다.
+
+## Quick start
+
+요구 사항: Python 3.10+ (Windows), 그 외 의존성 없음.
+
+```powershell
+git clone https://github.com/<you>/home-folders-db.git
+cd home-folders-db
+python scan.py            # 전체 스캔 + DB 생성 (data/home_folders.db)
+python scan.py --quick    # 용량 위주 빠른 스캔 (exe 버전정보 생략)
+python scan.py --known-only   # 폴더 재스캔 없이 큐레이션 매핑만 DB에 적용
+
+python query.py stats
+python query.py lookup Chrome
+python query.py detail "%USERPROFILE%\AppData\Local\Google"
+python query.py largest --limit 20
+python query.py unknown --min-mb 50   # 정체를 조사해야 할 폴더
+python query.py stale                 # 오래되고 크고 미연결된 폴더
+python query.py program "Visual Studio Code"
+```
+
+## MCP server
+
+`mcp_server.py`는 MCP SDK 없이 stdio JSON-RPC로 MCP 프로토콜을 직접 구현하므로
+어떤 MCP 클라이언트(OpenCode, Claude Code, Cursor 등)에도 그대로 붙일 수 있다.
+
+OpenCode (`opencode.json`) 예시:
+
+```jsonc
+{
+  "mcp": {
+    "home-db": {
+      "type": "local",
+      "command": ["python", "C:\\path\\to\\home-folders-db\\mcp_server.py"],
+      "enabled": true
+    }
+  }
+}
+```
+
+도구: `db_stats`, `lookup_folder`, `folder_detail`, `largest_folders`,
+`unknown_folders`, `stale_candidates`, `program_folders`, `search_folders`,
+`add_folder_note`(쓰기), `set_cleanup_action`(쓰기).
+
+프로토콜 테스트: `python test_mcp.py`
+
+**파일 삭제 도구는 없다.** 이 DB는 "무엇이고 근거가 무엇인가"만 알려주고,
+실제 삭제 판단·실행은 사람이 한다.
+
+## Database schema
+
+| 테이블 | 역할 |
+|---|---|
+| `programs` | 설치 프로그램 (레지스트리 + exe 버전정보로 보완) |
+| `folders` | 스캔 대상 1단계 폴더: path, 용량, 파일수, 최신수정, 종류(`folder_kind`), 정리 권고(`cleanup_action`) |
+| `executables` | 폴더 안 exe의 ProductName/CompanyName — 폴더 정체 판별의 핵심 증거 |
+| `folder_programs` | 폴더↔프로그램 연결. `confidence` + `match_type` + `evidence` 필수 |
+| `known_mappings` | 큐레이션 지식. 재스캔해도 유지됨 |
+| `folder_notes` | 폴더별 조사 메모 (MCP `add_folder_note`) |
+| `tistory_posts` | (선택) 블로그 글과의 연결 기록 |
+| `folder_search` | FTS5 통합검색 (폴더명/경로/프로그램/메모) |
+
+뷰: `v_folder_detail`, `v_unknown_folders`(AppData·dotfolder 중 연결이 약한 폴더),
+`v_largest_folders`, `v_stale_candidates`(180일+ 미수정 · 50MB+ · 미연결).
+
+연결 근거와 신뢰도:
+
+- `install_path` 95 (깊은 경로면 70) — InstallLocation 포함 관계
+- `process_path` 90 — 실행 중 프로세스 exe가 그 폴더 안 (공용 런타임은 60)
+- `exe_version` 70–85 — 폴더 안 exe의 ProductName
+- `name_match` 80 — 폴더명 ≈ 프로그램명
+- `curated` 75 — `known_mappings.py`의 조사 지식
+
+자세한 DDL은 [`schema.sql`](schema.sql) 참고.
+
+## Curated mappings
+
+`known_mappings.py`는 폴더 패턴 → 프로그램/설명 지식 베이스다. 스캔 결과의
+미연결 폴더를 보고 AI(또는 사람)가 새 매핑을 추가한 뒤 `python scan.py --known-only`
+로 DB에 반영한다.
+
+이 PC에서만 확인되는 개별 앱 관찰(용량·날짜 포함)은 `known_mappings_local.py`에
+두면 자동으로 병합되며, 이 파일은 `.gitignore` 대상이라 공개 레포에 올라가지 않는다.
+
+## Optional: Tistory export
+
+`tistory_export.py`는 DB에서 블로그 발행용 마크다운(인덱스 글 + 폴더별 글)과
+`manifest.json`을 생성한다. 실제 발행은 티스토리 MCP 도구 등으로 수행하고,
+발행 후 `record_tistory.py`로 `post_id`를 DB에 연결한다. 로컬 경로가 섞이므로
+기본 전제는 **비공개(private)** 발행이다.
+
+## Privacy / safety
+
+- 스캔은 정션(reparse point)을 따라가지 않고, 자격증명 파일(`.ssh`, `.azure` 등)의
+  **내용은 읽지 않고** 폴더 존재/용량만 기록한다.
+- DB(`data/home_folders.db`), 스캔 로그, 로컬 매핑은 `.gitignore`로 제외된다.
+  공개 레포에 **본인 PC의 폴더 인벤토리를 올리지 않는다.**
+- 이 프로그램은 파일을 삭제하지 않는다. `cleanup_action`은 권고일 뿐이다.
+
+## Layout
+
+```
+home-folders-db/
+├─ schema.sql             DB 설계
+├─ scan.py                수집기 (레지스트리 + 프로세스 + exe 버전정보 + 용량)
+├─ known_mappings.py      큐레이션 지식 (일반)
+├─ known_mappings_local.py  로컬 전용 지식 (gitignore, 선택)
+├─ db_query.py            조회 공용 로직
+├─ query.py               CLI 조회
+├─ mcp_server.py          MCP 서버 (stdio, 의존성 없음)
+├─ test_mcp.py            MCP 프로토콜 테스트
+├─ tistory_export.py      (선택) 블로그 발행용 마크다운 생성
+├─ record_tistory.py      (선택) 발행 기록을 DB에 연결
+└─ data/home_folders.db   실제 DB (gitignore, scan.py가 생성)
+```
+
+## License
+
+MIT — [`LICENSE`](LICENSE) 참고.

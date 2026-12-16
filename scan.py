@@ -1,0 +1,557 @@
+# -*- coding: utf-8 -*-
+"""로컬 Home / AppData 스캐너 -> SQLite DB (home-cleanup-db/data/home_folders.db)
+
+수집 증거:
+  1) 레지스트리 Uninstall 키 (설치 프로그램 목록)
+  2) 실행 중 프로세스의 exe 경로 (psutil)
+  3) 폴더 안 exe/dll 의 PE 버전정보 (ctypes VerQueryValueW, pywin32 불필요)
+  4) 폴더 용량/파일수/최신수정시각, 샘플 파일명
+  5) known_mappings.py 큐레이션 지식
+
+사용법:
+  python scan.py                 # 전체 스캔 + DB 갱신
+  python scan.py --quick         # 용량만 (exe 버전정보 생략, 빠름)
+  python scan.py --no-home       # AppData만
+"""
+import argparse
+import ctypes
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import winreg
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DB_PATH = HERE / "data" / "home_folders.db"
+SCHEMA = HERE / "schema.sql"
+REPARSE = 0x400
+SKIP_DIR_NAMES = {  # Home 1단계에서 AppData와 별도로 처리하거나 스킵
+    "appdata", "application data", "cookies", "local settings", "my documents",
+    "netHood".lower(), "printhood", "recent", "sendto", "templates",
+    "start menu", "sysinternals",
+}
+HOME_SKIP = {"appdata", "application data", "cookies", "local settings",
+             "my documents", "nethood", "printhood", "recent", "sendto",
+             "templates", "start menu"}
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def norm(s):
+    """이름 비교용 정규화: 소문자, 버전숫자/구두점 제거."""
+    if not s:
+        return ""
+    s = s.lower()
+    s = re.sub(r"\(\d+(\.\d+)*\)", " ", s)
+    s = re.sub(r"\b(v|version)\s*\d+(\.\d+)*\b", " ", s)
+    s = re.sub(r"\d+(\.\d+){1,3}\b", " ", s)
+    s = re.sub(r"[^0-9a-z가-힣]+", "", s)
+    return s.strip()
+
+
+# ---------------------------------------------------------------- PE 버전정보
+def pe_version_info(path):
+    """ctypes 로 파일 버전 리소스에서 ProductName/CompanyName 등을 읽는다."""
+    try:
+        size = ctypes.windll.version.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return {}
+        buf = ctypes.create_string_buffer(size)
+        if not ctypes.windll.version.GetFileVersionInfoW(path, 0, size, buf):
+            return {}
+
+        class VS_FIXED(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_ulong * 13)]
+
+        out = {}
+        ptr = ctypes.c_void_p()
+        ln = ctypes.c_uint()
+        if ctypes.windll.version.VerQueryValueW(buf, "\\VarFileInfo\\Translation", ctypes.byref(ptr), ctypes.byref(ln)):
+            lang = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ulong * 2)).contents
+            langs = [(lang[0] & 0xFFFF, lang[0] >> 16, lang[1] & 0xFFFF)]
+        else:
+            langs = [(0x0409, 0x04B0, 0x04B0)]
+        for langid, _cp1, cp in langs:
+            for key in ("ProductName", "CompanyName", "FileDescription", "FileVersion", "OriginalFilename"):
+                sub = f"\\StringFileInfo\\{langid:04x}{cp:04x}\\{key}"
+                if ctypes.windll.version.VerQueryValueW(buf, sub, ctypes.byref(ptr), ctypes.byref(ln)) and ln.value:
+                    out[key] = ctypes.wstring_at(ptr, ln.value).strip("\x00").strip()
+            if out.get("ProductName"):
+                break
+        return out
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------- 레지스트리 프로그램
+UNINSTALL_KEYS = [
+    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+]
+
+
+def registry_programs():
+    progs, seen = [], set()
+    for hive, sub in UNINSTALL_KEYS:
+        try:
+            root = winreg.OpenKey(hive, sub)
+        except OSError:
+            continue
+        with root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    sk = winreg.OpenKey(root, winreg.EnumKey(root, i))
+                except OSError:
+                    continue
+                with sk:
+                    def val(name):
+                        try:
+                            v, _ = winreg.QueryValueEx(sk, name)
+                            return str(v).strip() if v not in (None, "") else ""
+                        except OSError:
+                            return ""
+                    name = val("DisplayName")
+                    if not name:
+                        continue
+                    key = (name.lower(), val("DisplayVersion").lower(), val("InstallLocation").lower())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    progs.append({
+                        "name": name, "publisher": val("Publisher") or None,
+                        "version": val("DisplayVersion") or None,
+                        "install_location": val("InstallLocation") or None,
+                        "uninstall_string": val("UninstallString") or None,
+                        "display_icon": val("DisplayIcon") or None,
+                    })
+    return progs
+
+
+def running_processes():
+    try:
+        import psutil
+    except ImportError:
+        return []
+    out = []
+    for p in psutil.process_iter(["name", "exe"]):
+        try:
+            if p.info.get("exe"):
+                out.append(p.info)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return out
+
+
+# ---------------------------------------------------------------- 폴더 스캔
+def scan_folder(top: Path):
+    """top 폴더 1개의 용량/파일수/최신시각/샘플/exe 목록 반환."""
+    size = files = dirs = 0
+    newest = oldest = None
+    samples, exes = [], []
+    ext_counter = Counter()
+    base_depth = len(top.parts)
+    for dirpath, dirnames, filenames in os.walk(top, topdown=True, followlinks=False):
+        # 재parse(정션/심링크) 하위 디렉터리는 순회하지 않는다 (중복/루프 방지)
+        keep = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            try:
+                if os.stat(full).st_file_attributes & REPARSE:
+                    continue
+            except OSError:
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        depth = len(Path(dirpath).parts) - base_depth
+        dirs += len(dirnames)
+        for fn in filenames:
+            fp = os.path.join(dirpath, fn)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            size += st.st_size
+            files += 1
+            mt = st.st_mtime
+            newest = mt if newest is None or mt > newest else newest
+            oldest = mt if oldest is None or mt < oldest else oldest
+            ext = os.path.splitext(fn)[1].lower()
+            if ext:
+                ext_counter[ext] += 1
+            if depth <= 1 and len(samples) < 40:
+                samples.append(fn)
+            if fn.lower().endswith(".exe") and depth <= 4 and len(exes) < 30:
+                exes.append(fp)
+    def fmt(t):
+        try:
+            return datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds") if t else None
+        except (OSError, OverflowError, ValueError):
+            return None
+    return {
+        "size_bytes": size, "file_count": files, "dir_count": dirs,
+        "newest_mtime": fmt(newest), "oldest_mtime": fmt(oldest),
+        "sample_files": samples, "top_extensions": dict(ext_counter.most_common(8)),
+        "exes": exes,
+    }
+
+
+def list_roots(include_home=True):
+    home = Path(os.environ["USERPROFILE"])
+    roots = []
+    if include_home:
+        roots.append(("home", home, HOME_SKIP))
+    roots.append(("appdata_local", Path(os.environ["LOCALAPPDATA"]), set()))
+    roots.append(("appdata_roaming", Path(os.environ["APPDATA"]), set()))
+    roots.append(("appdata_locallow", home / "AppData" / "LocalLow", set()))
+    return roots
+
+
+# ---------------------------------------------------------------- DB
+def connect():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA.read_text(encoding="utf-8"))
+    return conn
+
+
+def upsert_program(conn, p, ts):
+    cur = conn.execute(
+        "INSERT INTO programs(name,publisher,version,install_location,uninstall_string,display_icon,source,first_seen_at,last_seen_at)"
+        " VALUES(?,?,?,?,?,?,'registry_uninstall',?,?)"
+        " ON CONFLICT(name, version, install_location) DO UPDATE SET"
+        " publisher=excluded.publisher, uninstall_string=excluded.uninstall_string,"
+        " display_icon=excluded.display_icon, last_seen_at=excluded.last_seen_at RETURNING id",
+        (p["name"], p.get("publisher"), p.get("version") or "", p.get("install_location") or "",
+         p.get("uninstall_string"), p.get("display_icon"), ts, ts))
+    return cur.fetchone()[0]
+
+
+def ensure_program(conn, name, publisher=None, version=None, install_location=None, source="exe_version", ts=""):
+    if not name:
+        return None
+    cur = conn.execute(
+        "INSERT INTO programs(name,publisher,version,install_location,source,first_seen_at,last_seen_at)"
+        " VALUES(?,?,?,?,?,?,?)"
+        " ON CONFLICT(name, version, install_location) DO UPDATE SET last_seen_at=excluded.last_seen_at RETURNING id",
+        (name, publisher, version or "", install_location or "", source, ts, ts))
+    return cur.fetchone()[0]
+
+
+def link(conn, folder_id, program_id, confidence, match_type, evidence, ts):
+    conn.execute(
+        "INSERT INTO folder_programs(folder_id,program_id,confidence,match_type,evidence,created_at)"
+        " VALUES(?,?,?,?,?,?) ON CONFLICT(folder_id,program_id,match_type) DO UPDATE SET"
+        " confidence=excluded.confidence, evidence=excluded.evidence",
+        (folder_id, program_id, confidence, match_type, evidence, ts))
+
+
+FTS_DDL = """CREATE VIRTUAL TABLE folder_search USING fts5(
+    folder_name, path, program_name, publisher, note_kr, content = '')"""
+
+
+def rebuild_fts(conn):
+    # contentless FTS5 테이블은 DELETE 가 금지되므로 DROP 후 재생성한다
+    conn.execute("DROP TABLE IF EXISTS folder_search")
+    conn.execute(FTS_DDL)
+    rows = conn.execute("""
+        SELECT f.name, f.path,
+               COALESCE(group_concat(p.name,' '),'') AS progs,
+               COALESCE(group_concat(p.publisher,' '),'') AS pubs,
+               COALESCE(max(km.note_kr),'') AS note
+        FROM folders f
+        LEFT JOIN folder_programs fp ON fp.folder_id=f.id
+        LEFT JOIN programs p ON p.id=fp.program_id
+        LEFT JOIN known_mappings km ON 0
+        WHERE f.is_present=1
+        GROUP BY f.id""").fetchall()
+    # note_kr 은 known_mappings 조인 방법이 복잡하므로 폴더별 best note를 별도 조회해 채운다
+    for r in rows:
+        note_row = conn.execute(
+            "SELECT note_kr FROM known_mappings WHERE pattern LIKE '%' || ? || '%'", (r["name"].lower(),)).fetchone()
+        note = note_row[0] if note_row else ""
+        conn.execute("INSERT INTO folder_search(rowid,folder_name,path,program_name,publisher,note_kr) VALUES(?,?,?,?,?,?)",
+                     (conn.execute("SELECT id FROM folders WHERE path=?", (r["path"],)).fetchone()[0],
+                      r["name"], r["path"], r["progs"], r["pubs"], note or ""))
+
+
+STANDARD_HOME = {"desktop", "documents", "downloads", "pictures", "music", "videos",
+                 "onedrive", "saved games", "contacts", "favorites", "links", "searches",
+                 "3d objects"}
+
+
+def classify(name, root_type, linked, newest_mtime, size, sample_files):
+    low = name.lower()
+    kind = "program_data" if root_type.startswith("appdata") else "user_data"
+    if root_type == "home" and not low.startswith(".") and low not in STANDARD_HOME:
+        kind = "user_project"   # 사용자가 만든 프로젝트 폴더 (AI, develop, comfy_test 등)
+    if low.startswith("."):
+        kind = "dev_tool"
+    if any(k in low for k in ("cache", "temp", "tmp")):
+        kind = "cache" if "temp" not in low else "temp"
+    if linked:
+        pass
+    elif kind == "user_data":
+        kind = "user_data"
+    # cleanup_action
+    action = "review"
+    if kind in ("cache", "temp"):
+        action = "cache_candidate"
+    if root_type.startswith("appdata") and linked:
+        action = "do_not_delete"
+    if root_type.startswith("appdata") and not linked and newest_mtime:
+        try:
+            age_days = (datetime.now().astimezone() - datetime.fromisoformat(newest_mtime)).days
+        except ValueError:
+            age_days = 0
+        if age_days > 180 and size >= 50 * 1024 * 1024:
+            action = "stale_candidate"
+    return kind, action
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quick", action="store_true", help="exe 버전정보 생략")
+    ap.add_argument("--no-home", action="store_true")
+    ap.add_argument("--known-only", action="store_true", help="폴더 재스캔 없이 known_mappings만 DB에 적용")
+    args = ap.parse_args()
+
+    sys.path.insert(0, str(HERE))
+    from known_mappings import KNOWN_MAPPINGS
+    try:  # 로컬 전용 매핑(gitignore) — 이 PC에서만 확인되는 개별 앱 관찰
+        from known_mappings_local import LOCAL_KNOWN_MAPPINGS
+        KNOWN_MAPPINGS = KNOWN_MAPPINGS + LOCAL_KNOWN_MAPPINGS
+    except ImportError:
+        pass
+
+    ts = now_iso()
+    conn = connect()
+
+    if args.known_only:
+        for pattern, pname, publisher, kind, action, note in KNOWN_MAPPINGS:
+            conn.execute(
+                "INSERT INTO known_mappings(pattern,program_name,publisher,folder_kind,cleanup_action,note_kr,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(pattern) DO UPDATE SET program_name=excluded.program_name,"
+                " publisher=excluded.publisher, folder_kind=excluded.folder_kind, cleanup_action=excluded.cleanup_action,"
+                " note_kr=excluded.note_kr, updated_at=excluded.updated_at",
+                (pattern, pname, publisher, kind, action, note, ts, ts))
+        conn.commit()
+        rows = conn.execute("SELECT pattern,program_name,publisher,folder_kind,cleanup_action FROM known_mappings").fetchall()
+        applied = 0
+        for f in conn.execute("SELECT id,path,name,root_type FROM folders WHERE is_present=1").fetchall():
+            for r in rows:
+                pat = r["pattern"].lower()
+                matched = False
+                if ":" in pat and pat.split(":", 1)[0] in ("home", "appdata_local", "appdata_roaming", "appdata_locallow"):
+                    rt, nm = pat.split(":", 1)
+                    matched = (rt == f["root_type"] and nm == f["name"].lower())
+                else:
+                    matched = pat in f["path"].lower()
+                if matched and r["program_name"]:
+                    pid = ensure_program(conn, r["program_name"], publisher=r["publisher"], source="curated", ts=ts)
+                    if pid:
+                        link(conn, f["id"], pid, 75, "curated", f"known_mapping pattern={r['pattern']}", ts)
+                        conn.execute("UPDATE folders SET folder_kind=COALESCE(?,folder_kind), cleanup_action=? WHERE id=?",
+                                     (r["folder_kind"], r["cleanup_action"] or "review", f["id"]))
+                        applied += 1
+                    break
+        rebuild_fts(conn)
+        conn.commit()
+        print(f"[known-only] applied={applied} mappings={len(KNOWN_MAPPINGS)}")
+        conn.close()
+        return
+
+    run_id = conn.execute(
+        "INSERT INTO scan_runs(started_at,host,user_profile,roots_json,status) VALUES(?,?,?,?, 'running')",
+        (ts, os.environ.get("COMPUTERNAME", ""), os.environ.get("USERPROFILE", ""),
+         json.dumps([r for r, _, _ in list_roots(not args.no_home)]))).lastrowid
+    conn.commit()
+
+    # 1) 레지스트리 프로그램
+    progs = registry_programs()
+    prog_ids = {}          # id -> dict
+    by_norm_name = {}
+    for p in progs:
+        pid = upsert_program(conn, p, ts)
+        prog_ids[pid] = p
+        by_norm_name.setdefault(norm(p["name"]), []).append(pid)
+    conn.commit()
+    print(f"[registry] programs={len(progs)}", flush=True)
+
+    processes = running_processes()
+    print(f"[process] running={len(processes)}", flush=True)
+
+    # 2) known_mappings 적재 (큐레이션은 덮어씀)
+    for pattern, pname, publisher, kind, action, note in KNOWN_MAPPINGS:
+        conn.execute(
+            "INSERT INTO known_mappings(pattern,program_name,publisher,folder_kind,cleanup_action,note_kr,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(pattern) DO UPDATE SET program_name=excluded.program_name,"
+            " publisher=excluded.publisher, folder_kind=excluded.folder_kind, cleanup_action=excluded.cleanup_action,"
+            " note_kr=excluded.note_kr, updated_at=excluded.updated_at",
+            (pattern, pname, publisher, kind, action, note, ts, ts))
+    conn.commit()
+    known_rows = conn.execute("SELECT pattern,program_name,publisher,folder_kind,cleanup_action,note_kr FROM known_mappings").fetchall()
+
+    def known_match(root_type, folder_name, path_str):
+        low_path = path_str.lower()
+        for r in known_rows:
+            pat = r["pattern"].lower()
+            if pat.startswith(("home:", "appdata_local:", "appdata_roaming:", "appdata_locallow:")):
+                rt, nm = pat.split(":", 1)
+                if rt == root_type and nm == folder_name.lower():
+                    return r
+            elif pat in low_path:
+                return r
+        return None
+
+    # 이 실행에서 본 폴더 (사라진 표시용)
+    seen_paths = set()
+
+    for root_type, root_path, skip in list_roots(not args.no_home):
+        if not root_path.exists():
+            continue
+        tops = sorted([d for d in root_path.iterdir() if d.is_dir()], key=lambda p: p.name.lower())
+        print(f"[{root_type}] {len(tops)} folders ...", flush=True)
+        for top in tops:
+            if top.name.lower() in skip:
+                continue
+            try:
+                is_rep = bool(os.stat(top).st_file_attributes & REPARSE)
+            except OSError:
+                is_rep = False
+            path_str = str(top)
+            seen_paths.add(path_str.lower())
+
+            if is_rep:
+                info = {"size_bytes": 0, "file_count": 0, "dir_count": 0, "newest_mtime": None,
+                        "oldest_mtime": None, "sample_files": [], "top_extensions": {}, "exes": []}
+            else:
+                t0 = time.time()
+                info = scan_folder(top)
+                print(f"  {top.name}: {info['file_count']} files, {info['size_bytes']/1e6:.1f} MB ({time.time()-t0:.1f}s)", flush=True)
+
+            km = known_match(root_type, top.name, path_str)
+            linked_names = []
+            # 잠정 kind/action (연결 확정 후 재계산)
+            cur = conn.execute(
+                "INSERT INTO folders(path,name,parent_path,root_type,size_bytes,file_count,dir_count,newest_mtime,oldest_mtime,"
+                "sample_files,top_extensions,is_present,is_reparse,folder_kind,cleanup_action,first_seen_at,last_seen_at,scan_run_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(path) DO UPDATE SET size_bytes=excluded.size_bytes,file_count=excluded.file_count,"
+                "dir_count=excluded.dir_count,newest_mtime=excluded.newest_mtime,oldest_mtime=excluded.oldest_mtime,"
+                "sample_files=excluded.sample_files,top_extensions=excluded.top_extensions,is_present=1,"
+                "is_reparse=excluded.is_reparse,last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id RETURNING id",
+                (path_str, top.name, str(root_path), root_type, info["size_bytes"], info["file_count"], info["dir_count"],
+                 info["newest_mtime"], info["oldest_mtime"], json.dumps(info["sample_files"], ensure_ascii=False),
+                 json.dumps(info["top_extensions"], ensure_ascii=False), 1, 1 if is_rep else 0,
+                 (km["folder_kind"] if km else None),
+                 (km["cleanup_action"] if km and km["cleanup_action"] else "review"),
+                 ts, ts, run_id))
+            fid = cur.fetchone()[0]
+
+            folder_low = path_str.lower()
+            folder_norm = norm(top.name)
+            # 프로그램 소유 판별이 의미 있는 폴더만 자동연결한다 (사용자 프로젝트 폴더의 .venv exe 등은 노이즈)
+            auto_link_ok = root_type.startswith("appdata") or top.name.startswith(".")
+
+            # 증거 A: InstallLocation 포함 관계 (깊으면 컨테이너 폴더의 간접증거라 신뢰도 하향)
+            for pid, p in prog_ids.items():
+                il = (p.get("install_location") or "").rstrip("\\").lower()
+                if not il:
+                    continue
+                if folder_low == il or folder_low.startswith(il + "\\") or il.startswith(folder_low + "\\"):
+                    if il.startswith(folder_low + "\\"):
+                        depth = len(Path(il).relative_to(Path(folder_low)).parts)
+                    else:
+                        depth = 0
+                    conf = 95 if depth <= 1 else 70
+                    link(conn, fid, pid, conf, "install_path", f"InstallLocation={p['install_location']} (depth={depth})", ts)
+                    linked_names.append(p["name"])
+
+            # 증거 B: 실행 중 프로세스 exe 가 이 폴더 안
+            GENERIC_RUNTIME = {"python", "pythonw", "node", "bun", "deno"}
+            if auto_link_ok:
+                for pr in processes:
+                    exe = pr.get("exe") or ""
+                    if exe.lower().startswith(folder_low + "\\"):
+                        pname = re.sub(r"\.exe$", "", pr.get("name") or Path(exe).stem, flags=re.I)
+                        pid = ensure_program(conn, pname, source="process_path", ts=ts)
+                        if pid:
+                            prog_ids.setdefault(pid, {"name": pname})
+                            conf = 60 if pname.lower() in GENERIC_RUNTIME else 90
+                            link(conn, fid, pid, conf, "process_path", f"running exe={exe}", ts)
+                            linked_names.append(pname)
+
+            # 증거 C: 폴더 안 exe 버전정보
+            if not args.quick:
+                for exe in info["exes"][:30]:
+                    vi = pe_version_info(exe)
+                    conn.execute(
+                        "INSERT INTO executables(folder_id,path,name,product_name,company_name,file_description,file_version)"
+                        " VALUES(?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id,"
+                        " product_name=excluded.product_name, company_name=excluded.company_name,"
+                        " file_description=excluded.file_description, file_version=excluded.file_version",
+                        (fid, exe, Path(exe).name, vi.get("ProductName"), vi.get("CompanyName"),
+                         vi.get("FileDescription"), vi.get("FileVersion")))
+                    pname = vi.get("ProductName")
+                    if not pname or not auto_link_ok:
+                        continue
+                    # 레지스트리에 없어도 exe 증거로 프로그램 생성 (포터블/Electron 앱)
+                    pid = ensure_program(conn, pname, publisher=vi.get("CompanyName"), version=vi.get("FileVersion"), ts=ts)
+                    if pid:
+                        prog_ids.setdefault(pid, {"name": pname})
+                        conf = 85 if (norm(pname) == folder_norm or norm(pname) in by_norm_name) else 70
+                        link(conn, fid, pid, conf, "exe_version", f"exe={exe} ProductName={pname}", ts)
+                        linked_names.append(pname)
+
+            # 증거 D: 이름 정규화 일치
+            if auto_link_ok:
+                for pid in by_norm_name.get(folder_norm, []):
+                    link(conn, fid, pid, 80, "name_match", f"folder='{top.name}' ~ program='{prog_ids[pid]['name']}'", ts)
+                    linked_names.append(prog_ids[pid]["name"])
+
+            # 증거 E: 큐레이션 매핑
+            if km and km["program_name"]:
+                pid = ensure_program(conn, km["program_name"], publisher=km["publisher"], source="curated", ts=ts)
+                if pid:
+                    prog_ids.setdefault(pid, {"name": km["program_name"]})
+                    link(conn, fid, pid, 75, "curated", f"known_mapping pattern={km['pattern']}", ts)
+                    linked_names.append(km["program_name"])
+
+            # kind/action 확정
+            kind, action = classify(top.name, root_type, bool(linked_names), info["newest_mtime"], info["size_bytes"], info["sample_files"])
+            if km:
+                kind = km["folder_kind"] or kind
+                if km["cleanup_action"]:
+                    action = km["cleanup_action"]
+            conn.execute("UPDATE folders SET folder_kind=?, cleanup_action=? WHERE id=?", (kind, action, fid))
+            conn.commit()
+
+    # 사라진 폴더 표시
+    all_paths = [r[0] for r in conn.execute("SELECT path FROM folders WHERE is_present=1")]
+    for pth in all_paths:
+        if pth.lower() not in seen_paths:
+            conn.execute("UPDATE folders SET is_present=0 WHERE path=?", (pth,))
+
+    rebuild_fts(conn)
+    fcount = conn.execute("SELECT count(*) FROM folders WHERE is_present=1").fetchone()[0]
+    conn.execute("UPDATE scan_runs SET finished_at=?, folder_count=?, status='done' WHERE id=?", (now_iso(), fcount, run_id))
+    conn.commit()
+
+    linked = conn.execute("SELECT count(DISTINCT folder_id) FROM folder_programs").fetchone()[0]
+    total = conn.execute("SELECT count(*) FROM folders WHERE is_present=1").fetchone()[0]
+    print(f"[done] folders={total} linked={linked} unknown={total-linked} db={DB_PATH}")
+    conn.close()
+
+
+if __name__ == "__main__":
+    main()

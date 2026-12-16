@@ -1,0 +1,175 @@
+-- Home / AppData 폴더 ↔ 프로그램 연결 데이터베이스 (SQLite)
+-- 설계 원칙:
+--  1) 폴더와 프로그램은 1:N (한 프로그램이 여러 폴더를 만들고, 한 폴더를 여러 프로그램이 공유함)
+--  2) 모든 연결(link)에는 근거(evidence)와 신뢰도(confidence)가 붙는다. 근거 없는 연결은 금지.
+--  3) 수집(scan)은 멱등하다: 폴더/프로그램은 path·name 기준으로 upsert되고, 사라진 폴더는 is_present=0.
+--  4) 사람이/AI가 큐레이션한 지식(known_mappings, folder_notes)은 재수집해도 지워지지 않는다.
+--  5) 삭제 executable 은 이 DB에 없다. cleanup_action 은 조언일 뿐, 실제 삭제는 사람이 한다.
+
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+-- ---------------------------------------------------------------- 수집 실행
+CREATE TABLE IF NOT EXISTS scan_runs (
+    id            INTEGER PRIMARY KEY,
+    started_at    TEXT NOT NULL,
+    finished_at   TEXT,
+    host          TEXT,
+    user_profile  TEXT,
+    roots_json    TEXT,          -- 스캔한 루트 목록
+    folder_count  INTEGER,
+    status        TEXT NOT NULL DEFAULT 'running'   -- running | done | failed
+);
+
+-- ---------------------------------------------------------------- 프로그램
+-- 출처(source): registry_uninstall | exe_version | process_path | curated | known_mapping
+CREATE TABLE IF NOT EXISTS programs (
+    id              INTEGER PRIMARY KEY,
+    name            TEXT NOT NULL,
+    publisher       TEXT,
+    version         TEXT NOT NULL DEFAULT '',
+    install_location TEXT NOT NULL DEFAULT '',
+    uninstall_string TEXT,
+    display_icon    TEXT,
+    source          TEXT NOT NULL DEFAULT 'registry_uninstall',
+    first_seen_at   TEXT NOT NULL,
+    last_seen_at    TEXT NOT NULL,
+    UNIQUE (name, version, install_location)
+);
+
+-- ---------------------------------------------------------------- 폴더
+-- root_type: home | appdata_local | appdata_roaming | appdata_locallow
+-- cleanup_action: keep | review | cache_candidate | stale_candidate | do_not_delete
+CREATE TABLE IF NOT EXISTS folders (
+    id              INTEGER PRIMARY KEY,
+    path            TEXT NOT NULL UNIQUE,      -- 정규화된 절대경로 (소문자 아님, 표기는 보존)
+    name            TEXT NOT NULL,             -- 폴더명 (basename)
+    parent_path     TEXT,
+    root_type       TEXT NOT NULL,
+    size_bytes      INTEGER NOT NULL DEFAULT 0,
+    file_count      INTEGER NOT NULL DEFAULT 0,
+    dir_count       INTEGER NOT NULL DEFAULT 0,
+    newest_mtime    TEXT,
+    oldest_mtime    TEXT,
+    sample_files    TEXT,                      -- JSON 배열: 깊이<=2 파일명 샘플 (AI 판별용)
+    top_extensions  TEXT,                      -- JSON 객체: 확장자별 파일수 상위
+    is_present      INTEGER NOT NULL DEFAULT 1,
+    is_reparse      INTEGER NOT NULL DEFAULT 0,
+    folder_kind     TEXT,                      -- program_data|cache|user_data|dev_tool|config|temp|unknown
+    cleanup_action  TEXT NOT NULL DEFAULT 'review',
+    first_seen_at   TEXT NOT NULL,
+    last_seen_at    TEXT NOT NULL,
+    scan_run_id     INTEGER REFERENCES scan_runs(id)
+);
+CREATE INDEX IF NOT EXISTS idx_folders_root ON folders(root_type, is_present);
+CREATE INDEX IF NOT EXISTS idx_folders_size ON folders(size_bytes DESC);
+
+-- 폴더 안에서 발견한 실행파일 (버전정보 포함) — 폴더 정체 판별의 핵심 증거
+CREATE TABLE IF NOT EXISTS executables (
+    id              INTEGER PRIMARY KEY,
+    folder_id       INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    path            TEXT NOT NULL UNIQUE,
+    name            TEXT,
+    product_name    TEXT,
+    company_name    TEXT,
+    file_description TEXT,
+    file_version    TEXT,
+    UNIQUE (path)
+);
+CREATE INDEX IF NOT EXISTS idx_executables_folder ON executables(folder_id);
+
+-- ---------------------------------------------------------------- 폴더↔프로그램 연결
+-- match_type: install_path | exe_version | process_path | name_match | curated | registry_icon
+-- confidence: 0~100 (evidence 가 있어야 70 이상)
+CREATE TABLE IF NOT EXISTS folder_programs (
+    folder_id   INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    program_id  INTEGER NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+    confidence  INTEGER NOT NULL,
+    match_type  TEXT NOT NULL,
+    evidence    TEXT,          -- "InstallLocation=C:\...\GitHubDesktop", "exe=C:\...\Discord.exe (ProductName=Discord)"
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (folder_id, program_id, match_type)
+);
+CREATE INDEX IF NOT EXISTS idx_fp_folder ON folder_programs(folder_id, confidence DESC);
+CREATE INDEX IF NOT EXISTS idx_fp_program ON folder_programs(program_id);
+
+-- ---------------------------------------------------------------- 큐레이션 지식 (사람/AI가 채움)
+-- pattern: folder path 에 대한 부분일치(소문자 비교) 또는 '<root_type>:<name>' 정확일치
+-- 예) 'appdata_local:google' , 'home:.vscode' , 'appdata_local\microsoft\winword'
+CREATE TABLE IF NOT EXISTS known_mappings (
+    id              INTEGER PRIMARY KEY,
+    pattern         TEXT NOT NULL UNIQUE,
+    program_name    TEXT NOT NULL,
+    publisher       TEXT,
+    folder_kind     TEXT,
+    cleanup_action  TEXT,
+    note_kr         TEXT,      -- 한국어 설명: 이 폴더가 무엇이고 지워도 되는지
+    source          TEXT NOT NULL DEFAULT 'ai_curated',  -- ai_curated | human | tistory
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS folder_notes (
+    id          INTEGER PRIMARY KEY,
+    folder_id   INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    note        TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'ai',   -- ai | human | tistory | scan
+    created_at  TEXT NOT NULL
+);
+
+-- ---------------------------------------------------------------- Tistory 연결
+-- 한 행 = 이 DB 의 한 엔트리를 Tistory 글 하나로 발행한 기록
+-- mode: index(전체 지도 글 1개) | folder(폴더별 글) | program(프로그램별 글)
+CREATE TABLE IF NOT EXISTS tistory_posts (
+    id           INTEGER PRIMARY KEY,
+    mode         TEXT NOT NULL,
+    folder_id    INTEGER REFERENCES folders(id),
+    program_id   INTEGER REFERENCES programs(id),
+    blog_url     TEXT NOT NULL,
+    post_id      TEXT UNIQUE,       -- Tistory 글 번호
+    title        TEXT NOT NULL,
+    slogan       TEXT,
+    visibility   TEXT NOT NULL DEFAULT 'private',  -- private|public|protected
+    url          TEXT,
+    published_at TEXT
+);
+
+-- ---------------------------------------------------------------- 검색 (FTS5)
+CREATE VIRTUAL TABLE IF NOT EXISTS folder_search USING fts5(
+    folder_name, path, program_name, publisher, note_kr,
+    content = ''
+);
+
+-- ---------------------------------------------------------------- 뷰
+DROP VIEW IF EXISTS v_folder_detail;
+DROP VIEW IF EXISTS v_unknown_folders;
+DROP VIEW IF EXISTS v_largest_folders;
+DROP VIEW IF EXISTS v_stale_candidates;
+CREATE VIEW IF NOT EXISTS v_folder_detail AS
+SELECT f.id AS folder_id, f.path, f.name, f.root_type, f.size_bytes,
+       f.file_count, f.newest_mtime, f.folder_kind, f.cleanup_action,
+       (SELECT p.name FROM folder_programs fp JOIN programs p ON p.id=fp.program_id
+         WHERE fp.folder_id=f.id ORDER BY fp.confidence DESC LIMIT 1) AS best_program,
+       (SELECT fp.confidence FROM folder_programs fp
+         WHERE fp.folder_id=f.id ORDER BY fp.confidence DESC LIMIT 1) AS best_confidence,
+       (SELECT count(*) FROM executables e WHERE e.folder_id=f.id) AS exe_count
+FROM folders f
+WHERE f.is_present=1;
+
+-- '정체를 조사해야 할' 폴더 = AppData 폴더 또는 Home의 dotfolder인데 프로그램 연결이 약한 경우.
+-- Home의 일반 폴더(사용자 프로젝트/문서)는 주인이 사용자 본인이므로 여기서 제외한다.
+CREATE VIEW IF NOT EXISTS v_unknown_folders AS
+SELECT * FROM v_folder_detail
+WHERE (best_program IS NULL OR best_confidence < 60)
+  AND (root_type LIKE 'appdata%' OR name LIKE '.%');
+
+CREATE VIEW IF NOT EXISTS v_largest_folders AS
+SELECT * FROM v_folder_detail ORDER BY size_bytes DESC;
+
+-- 오래됐고(180일) 크고(>=50MB), 설치된 프로그램과 연결되지 않은 폴더 = 정리 후보
+CREATE VIEW IF NOT EXISTS v_stale_candidates AS
+SELECT * FROM v_folder_detail
+WHERE newest_mtime IS NOT NULL
+  AND date(newest_mtime) < date('now','-180 days')
+  AND size_bytes >= 50*1024*1024
+  AND (best_program IS NULL OR best_confidence < 60);

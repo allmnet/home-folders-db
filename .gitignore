@@ -1,0 +1,19 @@
+# 로컬 DB와 스캔 산출물 — 공개 레포에 올리지 않는다 (개인 PC 인벤토리)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+*.log
+reports/
+tistory_posts/
+
+# 로컬 전용 큐레이션 매핑 (이 PC에서만 확인되는 개별 앱 관찰)
+known_mappings_local.py
+
+# 파이썬
+__pycache__/
+*.py[cod]
+.venv/
+
+# 기타
+.env
+.DS_Store

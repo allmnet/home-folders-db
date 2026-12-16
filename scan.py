@@ -192,6 +192,61 @@ def running_processes():
     return out
 
 
+def open_handles():
+    """현재 모든 프로세스가 열고 있는 파일 경로 한 번의 스냅샷 [(프로세스명, 소문자 경로)]."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    out = []
+    for p in psutil.process_iter(["name"]):
+        try:
+            files = p.open_files()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        name = p.info.get("name") or ""
+        for f in files:
+            out.append((name, f.path.lower()))
+    return out
+
+
+def in_use_users(path, handles):
+    """이 폴더(또는 하위)의 파일을 열고 있는 프로세스 이름 목록."""
+    low = path.lower().rstrip("\\")
+    users = set()
+    for name, hp in handles:
+        if hp == low or hp.startswith(low + "\\"):
+            users.add(name)
+    return sorted(users)
+
+
+def record_usage(conn, program_id, folder_id, ts, detail=False):
+    """사용 관찰 1회 기록. 기본은 최초 시점만(중복 무시), detail=True면 마지막 시점·HIT 수 갱신."""
+    if detail:
+        conn.execute(
+            "INSERT INTO program_folder_usage(program_id,folder_id,first_seen_at,last_seen_at,hits)"
+            " VALUES(?,?,?,?,1) ON CONFLICT(program_id,folder_id)"
+            " DO UPDATE SET last_seen_at=excluded.last_seen_at, hits=hits+1",
+            (program_id, folder_id, ts, ts))
+    else:
+        conn.execute(
+            "INSERT INTO program_folder_usage(program_id,folder_id,first_seen_at) VALUES(?,?,?)"
+            " ON CONFLICT(program_id,folder_id) DO NOTHING",
+            (program_id, folder_id, ts))
+
+
+def mark_in_use(conn, fid, path, handles, prog_ids, ts, detail):
+    """폴더의 사용중 여부를 저장하고, 사용중이면 프로그램과 연결해 사용 관찰을 남긴다."""
+    users = in_use_users(path, handles)
+    conn.execute("UPDATE folders SET in_use_now=?, in_use_by=? WHERE id=?",
+                 (1 if users else 0, ",".join(users)[:400] or None, fid))
+    for uname in users:
+        pid = ensure_program(conn, uname, source="process_path", ts=ts)
+        if pid:
+            prog_ids.setdefault(pid, {"name": uname})
+            record_usage(conn, pid, fid, ts, detail)
+
+
 # ---------------------------------------------------------------- 폴더 스캔
 def scan_folder(top: Path):
     """top 폴더 1개의 용량/파일수/최신시각/샘플/exe 목록 반환."""
@@ -262,6 +317,14 @@ def connect():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA.read_text(encoding="utf-8"))
+    # 기존 DB 마이그레이션 (CREATE TABLE IF NOT EXISTS 는 새 컬럼을 추가하지 않음)
+    for ddl in ("ALTER TABLE folders ADD COLUMN in_use_now INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE folders ADD COLUMN in_use_by TEXT"):
+        try:
+            conn.execute(ddl)
+        except sqlite3.OperationalError:
+            pass
+    conn.commit()
     return conn
 
 
@@ -447,6 +510,8 @@ def main():
     ap.add_argument("--quick", action="store_true", help="exe 버전정보 생략")
     ap.add_argument("--no-home", action="store_true")
     ap.add_argument("--known-only", action="store_true", help="폴더 재스캔 없이 known_mappings만 DB에 적용")
+    ap.add_argument("--usage-detail", action="store_true",
+                    help="사용 관찰에 마지막 사용 시각·HIT 수까지 기록 (기본은 최초 관찰 1회만)")
     args = ap.parse_args()
 
     sys.path.insert(0, str(HERE))
@@ -524,6 +589,8 @@ def main():
 
     processes = running_processes()
     print(f"[process] running={len(processes)}", flush=True)
+    handles = open_handles()
+    print(f"[handles] open files={len(handles)} (usage_detail={args.usage_detail})", flush=True)
 
     # 2) known_mappings 적재 (큐레이션은 덮어씀)
     for pattern, pname, publisher, kind, action, note in KNOWN_MAPPINGS:
@@ -594,6 +661,7 @@ def main():
             fid = cur.fetchone()[0]
             # 이전 스캔의 자동 링크는 낡을 수 있으므로 전부 지우고 이번 스캔 증거로 다시 만든다 (curated도 재적용됨)
             conn.execute("DELETE FROM folder_programs WHERE folder_id=?", (fid,))
+            mark_in_use(conn, fid, path_str, handles, prog_ids, ts, args.usage_detail)
 
             folder_low = path_str.lower()
             folder_norm = norm(top.name)
@@ -698,6 +766,7 @@ def main():
                          "cache", "cache_candidate", ts, ts, run_id))
                     sfid = cur.fetchone()[0]
                     conn.execute("DELETE FROM folder_programs WHERE folder_id=?", (sfid,))
+                    mark_in_use(conn, sfid, spath, handles, prog_ids, ts, args.usage_detail)
                     if runtime:
                         pid = ensure_program(conn, runtime, source="curated", ts=ts)
                         if pid:
@@ -739,6 +808,7 @@ def main():
                          skind, saction, ts, ts, run_id))
                     sfid = cur.fetchone()[0]
                     conn.execute("DELETE FROM folder_programs WHERE folder_id=?", (sfid,))
+                    mark_in_use(conn, sfid, spath, handles, prog_ids, ts, args.usage_detail)
                     # 확장 폴더 등 install_location이 하위 폴더 자체인 경우
                     for pid, p in list(prog_ids.items()):
                         il = (p.get("install_location") or "").rstrip("\\").lower()

@@ -35,6 +35,7 @@ def main():
             ("unknown_folders", {"limit": 3, "min_size_mb": 50}),
             ("orphan_candidates", {"min_size_mb": 10}),
             ("removed_programs", {}),
+            ("usage_report", {"sort": "last", "limit": 3}),
         ], start=3):
             r = send(proc, {"jsonrpc": "2.0", "id": i, "method": "tools/call",
                             "params": {"name": tool, "arguments": args}})

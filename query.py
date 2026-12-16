@@ -33,6 +33,8 @@ def main():
     p = sub.add_parser("orphans"); p.add_argument("--min-mb", type=float, default=0, help="프로그램은 사라졌는데 폴더만 남은 삭제 후보")
     sub.add_parser("removed")
     p = sub.add_parser("history"); p.add_argument("text")
+    p = sub.add_parser("usage"); p.add_argument("--sort", choices=["last", "hits", "first"], default="last")
+    p.add_argument("--limit", type=int, default=50); p.add_argument("--program")
     args = ap.parse_args()
 
     conn = dq.connect()
@@ -58,6 +60,8 @@ def main():
         print(json.dumps(dq.removed_programs(conn), ensure_ascii=False, indent=2))
     elif args.cmd == "history":
         print(json.dumps(dq.folder_history(conn, text=args.text), ensure_ascii=False, indent=2))
+    elif args.cmd == "usage":
+        print(json.dumps(dq.usage_report(conn, args.sort, args.limit, args.program), ensure_ascii=False, indent=2))
     conn.close()
 
 

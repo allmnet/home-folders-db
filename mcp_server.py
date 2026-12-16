@@ -14,6 +14,7 @@
   orphan_candidates      프로그램은 사라졌는데 폴더만 남은 삭제 후보 (티어+근거)
   removed_programs       이전 스캔에 있다가 사라진 프로그램 = 사용자가 삭제한 프로그램
   folder_history         폴더 존재 이력: 마지막으로 있던 스캔과 처음 없어진 스캔 사이 구간
+  usage_report           프로그램↔폴더 사용 관찰: 최초/마지막 사용 시각, HIT 수
   program_folders        프로그램 -> 그 프로그램이 만든 폴더 목록
   search_folders         FTS 통합검색
   add_folder_note        (쓰기) AI가 조사한 내용을 메모로 DB에 남김
@@ -64,6 +65,11 @@ TOOLS = [
     {"name": "folder_history", "description": "폴더의 존재 이력: 어느 스캔에 있었는지, 삭제됐다면 마지막으로 있던 스캔과 처음 없어진 스캔 사이의 구간(deleted_between)을 반환",
      "inputSchema": {"type": "object", "properties": {
          "folder_id": {"type": "integer"}, "text": {"type": "string", "description": "폴더 경로 또는 이름"}}}},
+    {"name": "usage_report", "description": "프로그램↔폴더 사용 관찰 보고서. 기본 스캔은 최초 관찰만 저장하므로 last_seen_at·hits는 scan.py --usage-detail 실행 시에만 채워진다.",
+     "inputSchema": {"type": "object", "properties": {
+         "sort": {"type": "string", "enum": ["last", "hits", "first"], "default": "last"},
+         "limit": {"type": "integer", "default": 50},
+         "program_name": {"type": "string"}}}},
 
     {"name": "program_folders", "description": "프로그램 이름으로 검색해 그 프로그램이 만든 폴더 목록을 얻는다",
      "inputSchema": {"type": "object", "properties": {
@@ -105,6 +111,8 @@ def call_tool(name, args):
             return dq.removed_programs(conn)
         if name == "folder_history":
             return dq.folder_history(conn, folder_id=args.get("folder_id"), text=args.get("text"))
+        if name == "usage_report":
+            return dq.usage_report(conn, args.get("sort", "last"), int(args.get("limit", 50)), args.get("program_name"))
         if name == "program_folders":
             return dq.program_folders(conn, args["program_name"])
         if name == "search_folders":

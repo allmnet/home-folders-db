@@ -3,40 +3,45 @@
 목표: "오늘 어떤 프로그램이 어떤 파일을 썼는가"를 추적해, 폴더별 `last_used_at`을
 얻고 삭제 후보 판정(orphan/stale)을 정확하게 만든다.
 
-## 핵심 원칙: 원본 이벤트는 저장하지 않는다
+## 핵심 원칙: 원본 이벤트는 저장하지 않고, 쌍당 한 행만 둔다
 
 파일 IO 이벤트는 초당 수백~수천 건이라 그대로 저장하면 DB가 순식간에 GB 단위가 된다.
-대신 (프로그램, 폴더, 날짜) 단위로 **집계 UPSERT**만 한다:
+대신 (프로그램, 폴더) 쌍당 **딱 한 행**만 두고 UPSERT 한다. 기본 저장은
+**최초 관찰 시점 1회**이고, `--usage-detail` 옵션을 켤 때만 같은 행의
+마지막 사용 시각과 HIT 수를 갱신한다:
 
 ```sql
 CREATE TABLE IF NOT EXISTS program_folder_usage (
-    program_id INTEGER NOT NULL REFERENCES programs(id),
-    folder_id  INTEGER NOT NULL REFERENCES folders(id),
-    day        TEXT NOT NULL,          -- YYYY-MM-DD
-    first_seen_at TEXT NOT NULL,
-    last_seen_at  TEXT NOT NULL,
-    hits       INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (program_id, folder_id, day)
+    program_id    INTEGER NOT NULL REFERENCES programs(id),
+    folder_id     INTEGER NOT NULL REFERENCES folders(id),
+    first_seen_at TEXT NOT NULL,            -- 최초 관찰 시점 (항상)
+    last_seen_at  TEXT,                    -- --usage-detail 일 때만
+    hits          INTEGER NOT NULL DEFAULT 0, -- --usage-detail 일 때만 증가
+    PRIMARY KEY (program_id, folder_id)
 );
--- INSERT ... ON CONFLICT(program_id, folder_id, day)
+
+-- 기본 (scan.py):           ON CONFLICT(program_id, folder_id) DO NOTHING;
+-- 옵션 (--usage-detail):     ON CONFLICT(program_id, folder_id)
 --   DO UPDATE SET last_seen_at=excluded.last_seen_at, hits=hits+1;
 ```
 
-행 수 상한 ≈ 프로그램 수 × 관련 폴더 수 × 사용 일수 → 보통 수천~수만 행(수 MB).
-`hits`는 행이 아니라 카운터 컬럼이므로 "중복 히팅"이 있어도 저장량이 늘지 않는다.
-오래된 날짜 데이터는 일 단위 그대로 두거나 6개월 후 월 단위로 롤업한다.
+행 수 상한 = 프로그램 수 × 관련 폴더 수 → 보통 수천 행(수백 KB~수 MB).
+반복 이벤트는 행을 늘리지 않는다.
 
-파생 뷰:
+**왜 옵션인가**: 대부분의 목적은 "지워도 되는가"의 불리언 판정이라
+(프로그램 설치 여부 + 지금 사용 중 여부) 최초 관찰만으로 충분하다.
+"마지막 사용 시각 / 몇 번 썼나" 같은 이력이 필요할 때만 `--usage-detail`을 쓴다.
 
-```sql
-CREATE VIEW IF NOT EXISTS v_folder_last_used AS
-SELECT f.id AS folder_id, f.path,
-       max(u.last_seen_at) AS last_used_at,
-       sum(u.hits)         AS total_hits,
-       count(DISTINCT u.day) AS used_days
-FROM folders f LEFT JOIN program_folder_usage u ON u.folder_id = f.id
-GROUP BY f.id;
+조회:
+
+```powershell
+python query.py usage                      # 기본: 최초 관찰
+python query.py usage --sort last           # 마지막 사용 시각 순
+python query.py usage --sort hits           # HIT 많은 순
+python query.py usage --program Python
 ```
+
+파생 뷰 (`v_folder_last_used`): 폴더별 `first_used_at`, `last_used_at`, `hits` 요약.
 
 ## 커널 레벨 소스 비교
 
@@ -49,20 +54,47 @@ GROUP BY f.id;
 | 파일 감사(SACL) | O | 불필요 | 관리자, auditpol+SACL | 높음 | 높음(로그 폭증) |
 | psutil 폴링(open_files) | O | 불필요 | 없음 | 낮음 (짧은 IO 누락) | 낮음 |
 
-결론: 자체 드라이버는 지양한다. 이미 검증된 커널 소스(ETW 또는 Sysmon)를 쓰고,
-소비·집계만 우리 코드로 한다.
+결론: 자체 드라이버는 지양한다. 커널 소스가 꼭 필요하다면 이미 검증된
+ETW 또는 Sysmon을 쓰고 소비·집계만 우리 코드로 한다. 다만 정리 판정 목적에는
+아래의 경량 전용 프로그램으로 충분하다.
+
+## Sysmon 없이: 경량 전용 프로그램 (권장 기본안)
+
+목적이 "폴더별 마지막 사용 시각"이라면 커널 드라이버까지 갈 필요가 없다.
+`home-usage`라는 작은 상주 프로그램(관리자 불필요)을 만든다:
+
+1. **변경 감지 (이벤트 구동, 유휴 시 CPU ~0)**
+   `ReadDirectoryChangesW`(watchdog 라이브러리)로 `%USERPROFILE%` 하위 변경 이벤트만 받는다.
+   폴링이 아니라 커널이 알려주는 방식이라 거의 비용이 없고, 민감 경로·자체 DB 경로는 제외.
+2. **귀속 (변경이 있을 때만)**
+   이벤트가 온 폴더 근처에서 `psutil.Process.open_files()`로 열린 핸들을 조회해
+   어떤 프로세스가 그 폴더를 쥐고 있는지 확인한다 (수 초 내 캐시 사용).
+3. **저장**
+   메모리 dict에 모아 N초마다 `program_folder_usage` UPSERT (쌍당 한 행, first/last만).
+4. **보강 (공짜)**
+   Prefetch/Amcache/최근 실행 목록에서 "최근 실행된 프로그램"만 추가로 기록.
+
+한계: 아주 짧게 열고 닫는 IO는 놓칠 수 있다. 정리 판정에는 충분하고,
+정확도가 부족하면 그때 USN Journal(변경 기록, 관리자 필요)로 보완한다.
+
+| 방식 | 관리자 | 드라이버 | 구현 난이도 | 유휴 비용 | 정확도 |
+|---|---|---|---|---|---|
+| **home-usage (RDCW + 핸들 조회)** | 불필요 | 불필요 | 낮음 | ~0 | 중상 |
+| USN Journal 폴링 | 필요 | 불필요 | 낮음 | ~0 | 변경은 완전, 귀속 없음 |
+| ETW Kernel-File 직접 소비 | 필요 | 불필요 | 높음 | 낮음 | 높음 |
+| Sysmon | 필요 | 포함 | 낮음(설정만) | 낮음~중 | 높음 |
 
 ## 권장 단계
 
-1. **1단계 (관리자 불필요)**: `scan.py --sample-usage`처럼 몇 분 간격으로
-   `psutil.Process.open_files()`를 샘플링해 위 테이블에 집계. 긴 세션을 가진 앱은
-   대부분 잡히고 비용은 거의 0이다.
-2. **2단계 (관리자 1회 허용)**: ETW Kernel-File 실시간 세션 또는 Sysmon 최소 설정
-   (`FileCreate`/`FileDelete` + `ProcessCreate`, `C:\Users\<user>\*` 경로만 include,
-   제외 목록: 자체 DB 경로, 브라우저 캐시 등). 컬렉터는 배치(N초)로 flush.
-3. **3단계**: `last_used_at`을 orphan 판정에 반영.
-   - 180일 미사용 + 프로그램 없음 → `orphan_high` 승격
-   - 최근 7일 사용 → 무조건 `keep` (정리 후보에서 제외)
+1. **1단계 (이미 구현됨, 관리자 불필요)**: 스캔 시점에 열린 핸들 스냅샷
+   (`psutil.open_files`)으로 폴더별 `in_use_now`/`in_use_by`를 기록하고,
+   사용 중인 폴더는 프로그램별로 `program_folder_usage`에 관찰을 남긴다.
+   `in_use_now=1` 폴더는 삭제 후보에서 자동 제외된다.
+2. **2단계 (옵션)**: `scan.py --usage-detail`로 마지막 사용 시각·HIT 수까지 기록.
+   상주 수집기가 필요하면 `home-usage`(RDCW + 핸들 조회)를 추가한다.
+3. **3단계 (필요 시)**: ETW Kernel-File 또는 Sysmon으로 정밀 이벤트 수집.
+   - 프로그램 없음 + 미사용(180일) → `orphan_high` 승격
+   - 최근 사용 → 무조건 `keep`
 
 ## 최소 리소스 설정
 

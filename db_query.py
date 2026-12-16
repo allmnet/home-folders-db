@@ -85,6 +85,10 @@ def folder_detail(conn, folder_id=None, path=None):
         "SELECT path,name,product_name,company_name,file_description,file_version FROM executables WHERE folder_id=? LIMIT 30", (d["id"],)))
     d["notes"] = rows_to_dicts(conn.execute(
         "SELECT note,source,created_at FROM folder_notes WHERE folder_id=? ORDER BY id", (d["id"],)))
+    d["usage"] = rows_to_dicts(conn.execute("""
+        SELECT p.name AS program_name, u.first_seen_at, u.last_seen_at, u.hits
+        FROM program_folder_usage u JOIN programs p ON p.id=u.program_id
+        WHERE u.folder_id=? ORDER BY u.last_seen_at DESC, u.first_seen_at DESC""", (d["id"],)))
     d["tistory_posts"] = rows_to_dicts(conn.execute(
         "SELECT post_id,blog_url,title,visibility,url,published_at FROM tistory_posts WHERE folder_id=?", (d["id"],)))
     for k in ("sample_files", "top_extensions"):
@@ -268,6 +272,8 @@ def orphan_candidates(conn, min_size_mb=0):
     for f in folders:
         if f["size_bytes"] < min_bytes or f["name"].lower() in CONTAINER_FOLDER_NAMES:
             continue
+        if "in_use_now" in f.keys() and f["in_use_now"]:
+            continue  # 지금 사용 중인 폴더는 삭제 후보가 아니다
         links = conn.execute("""
             SELECT p.name, p.source FROM folder_programs fp JOIN programs p ON p.id=fp.program_id
             WHERE fp.folder_id=?""", (f["id"],)).fetchall()
@@ -407,6 +413,36 @@ def folder_history(conn, folder_id=None, text=None):
         "notes": rows_to_dicts(conn.execute(
             "SELECT note, source, created_at FROM folder_notes WHERE folder_id=? ORDER BY id", (folder_id,))),
     }
+
+
+def usage_report(conn, sort="last", limit=50, program=None):
+    """사용 관찰 보고서: 프로그램↔폴더별 최초/마지막 사용 시각과 HIT 수.
+
+    기본 스캔은 최초 관찰만 저장하므로 last_seen_at·hits 는 비어 있을 수 있다
+    (`scan.py --usage-detail` 로 채운다). sort: last | hits | first.
+    """
+    order = {
+        "last": "u.last_seen_at IS NULL, u.last_seen_at DESC, u.first_seen_at DESC",
+        "hits": "u.hits DESC, u.last_seen_at DESC",
+        "first": "u.first_seen_at DESC",
+    }.get(sort)
+    if order is None:
+        return {"error": "sort must be one of: last, hits, first"}
+    where, params = "", []
+    if program:
+        where = "WHERE p.name LIKE ?"
+        params.append(f"%{program}%")
+    rows = conn.execute(f"""
+        SELECT p.name AS program_name, f.path AS folder_path, f.name AS folder_name,
+               f.root_type, f.size_bytes, f.in_use_now, f.in_use_by,
+               u.first_seen_at, u.last_seen_at, u.hits,
+               CASE WHEN u.last_seen_at IS NULL THEN '(최초 관찰만 기록)' ELSE u.last_seen_at END AS last_used_display
+        FROM program_folder_usage u
+        JOIN programs p ON p.id = u.program_id
+        JOIN folders f ON f.id = u.folder_id
+        {where}
+        ORDER BY {order} LIMIT ?""", params + [limit]).fetchall()
+    return rows_to_dicts(rows)
 
 
 def add_note(conn, folder_id, note, source="ai"):

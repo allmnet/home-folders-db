@@ -46,6 +46,9 @@ python query.py program "Visual Studio Code"
 python query.py orphans       # 프로그램은 사라졌는데 폴더만 남은 삭제 후보
 python query.py removed       # 이전 스캔에 있다가 사라진 프로그램 (= 삭제한 프로그램)
 python query.py history vexp  # 폴더가 마지막으로 있던 스캔과 처음 없어진 스캔 사이 구간
+python query.py usage         # 프로그램↔폴더 사용 관찰 (--sort last|hits|first, --program 이름)
+
+python scan.py --usage-detail # 사용 관찰에 마지막 사용 시각·HIT 수까지 기록 (기본은 최초 1회만)
 ```
 
 ## MCP server
@@ -81,7 +84,7 @@ OpenCode (`opencode.json`) 예시:
 | 테이블 | 역할 |
 |---|---|
 | `programs` | 설치 프로그램 (레지스트리 + exe 버전정보로 보완) |
-| `folders` | 스캔 대상 폴더: Home/AppData 1단계 + Home 프로젝트 하위 재생성 가능 디렉터리(`root_type=home_subdir`, 예: `node_modules`, `.venv`, `target`) — path, 용량, 파일수, 최신수정, 종류, 정리 권고 |
+| `folders` | 스캔 대상 폴더: Home/AppData 1단계 + Home 프로젝트 하위 재생성 디렉터리(`home_subdir`: `node_modules`, `.venv`, `target` 등) + Home dot 폴더 하위 디렉터리(`home_dot_subdir`: `.cache/<tool>`, `.config/<app>`, `.vscode/extensions/<ext>` 등) — path, 용량, 파일수, 최신수정, 종류, 정리 권고. 민감 루트(`.ssh`, `.azure` 등)는 하위 폴더를 수집하지 않음 |
 | `executables` | 폴더 안 exe의 ProductName/CompanyName — 폴더 정체 판별의 핵심 증거 |
 | `folder_programs` | 폴더↔프로그램 연결. `confidence` + `match_type` + `evidence` 필수 |
 | `known_mappings` | 큐레이션 지식. 재스캔해도 유지됨 |

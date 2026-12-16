@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS folders (
     top_extensions  TEXT,                      -- JSON 객체: 확장자별 파일수 상위
     is_present      INTEGER NOT NULL DEFAULT 1,
     is_reparse      INTEGER NOT NULL DEFAULT 0,
+    in_use_now      INTEGER NOT NULL DEFAULT 0,   -- 스캔 시점에 프로세스가 이 폴더의 파일을 열고 있었음
+    in_use_by       TEXT,                          -- 그 프로세스 이름들 (쉼표 구분)
     folder_kind     TEXT,                      -- program_data|cache|user_data|dev_tool|config|temp|unknown
     cleanup_action  TEXT NOT NULL DEFAULT 'review',
     first_seen_at   TEXT NOT NULL,
@@ -141,6 +143,18 @@ CREATE TABLE IF NOT EXISTS folder_seen_runs (
     PRIMARY KEY (scan_run_id, folder_id)
 );
 
+-- ---------------------------------------------------------------- 사용 관찰 (옵션)
+-- 기본: (프로그램, 폴더) 쌍당 한 행, 최초 관찰 시점만 저장한다 (ON CONFLICT DO NOTHING).
+-- `scan.py --usage-detail` 옵션을 켜면 같은 행의 last_seen_at 과 hits(관측 횟수)를 갱신한다.
+CREATE TABLE IF NOT EXISTS program_folder_usage (
+    program_id    INTEGER NOT NULL REFERENCES programs(id),
+    folder_id     INTEGER NOT NULL REFERENCES folders(id),
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT,                       -- --usage-detail 로만 채워짐
+    hits          INTEGER NOT NULL DEFAULT 0, -- --usage-detail 로만 증가
+    PRIMARY KEY (program_id, folder_id)
+);
+
 -- ---------------------------------------------------------------- Tistory 연결
 -- 한 행 = 이 DB 의 한 엔트리를 Tistory 글 하나로 발행한 기록
 -- mode: index(전체 지도 글 1개) | folder(폴더별 글) | program(프로그램별 글)
@@ -171,9 +185,11 @@ DROP VIEW IF EXISTS v_largest_folders;
 DROP VIEW IF EXISTS v_stale_candidates;
 DROP VIEW IF EXISTS v_removed_programs;
 DROP VIEW IF EXISTS v_orphan_history;
+DROP VIEW IF EXISTS v_folder_last_used;
 CREATE VIEW IF NOT EXISTS v_folder_detail AS
 SELECT f.id AS folder_id, f.path, f.name, f.root_type, f.size_bytes,
        f.file_count, f.newest_mtime, f.folder_kind, f.cleanup_action,
+       f.in_use_now, f.in_use_by,
        (SELECT p.name FROM folder_programs fp JOIN programs p ON p.id=fp.program_id
          WHERE fp.folder_id=f.id ORDER BY fp.confidence DESC LIMIT 1) AS best_program,
        (SELECT fp.confidence FROM folder_programs fp
@@ -199,6 +215,15 @@ WHERE newest_mtime IS NOT NULL
   AND date(newest_mtime) < date('now','-180 days')
   AND size_bytes >= 50*1024*1024
   AND (best_program IS NULL OR best_confidence < 60);
+
+-- 폴더별 사용 관찰 요약 (last_used_at 은 --usage-detail 로 기록된 경우만 값이 있다)
+CREATE VIEW IF NOT EXISTS v_folder_last_used AS
+SELECT f.id AS folder_id, f.path,
+       max(u.last_seen_at)  AS last_used_at,
+       min(u.first_seen_at) AS first_used_at,
+       sum(u.hits)          AS hits
+FROM folders f LEFT JOIN program_folder_usage u ON u.folder_id = f.id
+GROUP BY f.id;
 
 -- 이전 스냅샷에는 있었지만 최신 스캔에서 사라진 프로그램 = 사용자가 삭제한 프로그램
 CREATE VIEW IF NOT EXISTS v_removed_programs AS

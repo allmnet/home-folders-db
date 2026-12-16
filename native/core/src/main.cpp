@@ -253,10 +253,68 @@ struct Options {
     std::wstring db_path = L"data\\home_folders.db";
     std::wstring root;             // 기본 %USERPROFILE%
     bool usage_detail = false;
+    bool hide_console = false;
     int runtime_sec = 0;          // 0 = 계속 실행
     int interval_sec = 10;       // 배치 주기
     int attribution_ttl_sec = 120;
+    std::vector<std::wstring> excludes; // 소문자 정규화된 경로 접두
 };
+
+// ------------------------------------------------------------------ 설정 파일(ini)
+// C# UI 와 공유하는 형식: key=value (UTF-8), '#'/';' 주석
+//   db=<경로>  root=<경로>  usage_detail=0|1  exclude=<경로> (여러 줄)
+static std::wstring expand_env(const std::wstring &s) {
+    wchar_t buf[32768];
+    DWORD n = ExpandEnvironmentStringsW(s.c_str(), buf, 32768);
+    return (n > 0 && n < 32768) ? std::wstring(buf, n - 1) : s;
+}
+
+static std::wstring trim_w(std::wstring s) {
+    auto not_space = [](wchar_t ch) { return !iswspace(ch); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+    return s;
+}
+
+static std::wstring normalize_path_key(const std::wstring &p) {
+    std::wstring s = lower_w(expand_env(trim_w(p)));
+    while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    return s;
+}
+
+struct IniConfig {
+    std::wstring db, root;
+    int usage_detail = -1; // -1 = 미지정
+    std::vector<std::wstring> excludes;
+};
+
+static IniConfig load_ini(const std::wstring &path) {
+    IniConfig cfg;
+    FILE *f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return cfg;
+    std::string content;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) content.append(buf, n);
+    fclose(f);
+    size_t start = 0;
+    while (start <= content.size()) {
+        size_t end = content.find('\n', start);
+        std::string line = content.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        start = (end == std::string::npos) ? content.size() + 1 : end + 1;
+        std::wstring wline = trim_w(Sqlite::from_utf8(line.c_str()));
+        if (wline.empty() || wline[0] == L'#' || wline[0] == L';') continue;
+        size_t eq = wline.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        std::wstring key = lower_w(trim_w(wline.substr(0, eq)));
+        std::wstring val = trim_w(wline.substr(eq + 1));
+        if (key == L"db") cfg.db = expand_env(val);
+        else if (key == L"root") cfg.root = expand_env(val);
+        else if (key == L"usage_detail") cfg.usage_detail = (val == L"1" || lower_w(val) == L"true") ? 1 : 0;
+        else if (key == L"exclude") cfg.excludes.push_back(normalize_path_key(val));
+    }
+    return cfg;
+}
 
 // ------------------------------------------------------------------ 수집기
 struct FolderRow {
@@ -321,13 +379,24 @@ public:
         self_db_low_ = n > 0 ? lower_w(std::wstring(full, n)) : lower_w(db_path);
     }
 
+    void set_excludes(std::vector<std::wstring> excludes) { excludes_low_ = std::move(excludes); }
+
+    bool is_excluded(const std::wstring &low) const {
+        if (!self_db_low_.empty() && low.compare(0, self_db_low_.size(), self_db_low_) == 0) return true;
+        for (auto &e : excludes_low_) {
+            if (e.empty() || low.size() < e.size()) continue;
+            if (low.compare(0, e.size(), e) == 0 && (low.size() == e.size() || low[e.size()] == L'\\')) return true;
+        }
+        return false;
+    }
+
     void on_files_changed(const std::set<std::wstring> &files) {
         // 폴더별로 묶는다 (같은 폴더는 보통 같은 프로그램이 사용)
         std::map<long long, std::vector<std::wstring>> folder_files;
         for (auto &file : files) {
             std::wstring low = lower_w(file);
-            // 수집기 자신의 DB/로그 쓰기는 무시 (자기 이벤트로 자기 폴더를 사용 중이라고 기록하지 않도록)
-            if (!self_db_low_.empty() && low.compare(0, self_db_low_.size(), self_db_low_) == 0) continue;
+            // 설정된 예외 경로(임시 디렉토리 등)와 자기 DB 쓰기는 무시
+            if (is_excluded(low)) continue;
             const FolderRow *f = match_folder(low);
             if (f) {
                 if (g_verbose && folder_files.find(f->id) == folder_files.end())
@@ -440,6 +509,7 @@ private:
     const Options &opt_;
     std::vector<FolderRow> folders_;
     std::wstring self_db_low_;
+    std::vector<std::wstring> excludes_low_;
     std::chrono::steady_clock::time_point last_folder_reload_{};
     std::unordered_map<std::string, long long> program_ids_;
     std::unordered_map<long long, CacheEntry> attrib_cache_;
@@ -522,20 +592,49 @@ int wmain(int argc, wchar_t **argv) {
     DWORD home_len = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
     if (home_len > 0 && home_len < MAX_PATH) opt.root = home;
 
+    // --config 사전 스캔 (기본: %LOCALAPPDATA%\home-folders-db\home-usage.ini)
+    std::wstring config_path;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::wstring(argv[i]) == L"--config") config_path = argv[i + 1];
+    if (config_path.empty()) {
+        wchar_t localapp[MAX_PATH] = L"";
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", localapp, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) config_path = std::wstring(localapp) + L"\\home-folders-db\\home-usage.ini";
+    }
+    IniConfig cfg = config_path.empty() ? IniConfig{} : load_ini(config_path);
+    if (!cfg.db.empty()) opt.db_path = cfg.db;
+    if (!cfg.root.empty()) opt.root = cfg.root;
+    if (cfg.usage_detail == 1) opt.usage_detail = true;
+    std::vector<std::wstring> excludes = cfg.excludes;
+    bool root_from_cli = false;
+
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         auto next = [&]() -> std::wstring { return (i + 1 < argc) ? argv[++i] : L""; };
         if (a == L"--db") opt.db_path = next();
-        else if (a == L"--root") opt.root = next();
+        else if (a == L"--root") { opt.root = next(); root_from_cli = true; }
+        else if (a == L"--config") { ++i; }
         else if (a == L"--usage-detail") opt.usage_detail = true;
+        else if (a == L"--exclude") excludes.push_back(normalize_path_key(next()));
+        else if (a == L"--hide") opt.hide_console = true;
         else if (a == L"--runtime") opt.runtime_sec = _wtoi(next().c_str());
         else if (a == L"--interval") opt.interval_sec = (std::max)(1, (int)_wtoi(next().c_str()));
         else if (a == L"--verbose") g_verbose = true;
         else if (a == L"--help" || a == L"-h") {
-            std::fwprintf(stdout, L"home-usage --db <db> [--root <dir>] [--usage-detail] [--runtime sec] [--interval sec] [--verbose]\n");
+            std::fwprintf(stdout,
+                          L"home-usage [--config ini] [--db db] [--root dir] [--exclude path]... "
+                          L"[--usage-detail] [--hide] [--runtime sec] [--interval sec] [--verbose]\n");
             return 0;
         }
     }
+    (void)root_from_cli;
+    // 예외 경로가 하나도 없으면 Windows 기본 임시 디렉토리를 제외한다 (부담이 큰 잡음 경로)
+    if (excludes.empty()) {
+        for (const wchar_t *def : {L"%TEMP%", L"%TMP%", L"C:\\Windows\\Temp"})
+            excludes.push_back(normalize_path_key(def));
+    }
+    opt.excludes = excludes;
+    if (opt.hide_console && GetConsoleWindow()) ShowWindow(GetConsoleWindow(), SW_HIDE);
     if (opt.root.empty()) {
         logf("USERPROFILE not set; pass --root");
         return 2;
@@ -549,6 +648,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     UsageCollector collector(db, opt);
     collector.set_self_db_path(opt.db_path);
+    collector.set_excludes(opt.excludes);
     if (!collector.init()) {
         logf("cannot initialize tables");
         return 2;

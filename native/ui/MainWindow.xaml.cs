@@ -55,11 +55,77 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        _dbPath = FindDb();
+        var cfg = AppConfig.Load();
+        _dbPath = File.Exists(cfg.DbPath) ? cfg.DbPath : FindDb();
         TbDbPath.Text = _dbPath;
         Grid.ItemsSource = _view;
         _ready = true;
         LoadData();
+    }
+
+    // ------------------------------------------------------------------ 설정 패널
+    private void ToggleSettings_Click(object sender, RoutedEventArgs e)
+    {
+        SettingsPanel.Visibility = SettingsPanel.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+        if (SettingsPanel.Visibility == Visibility.Visible) LoadSettingsUi();
+    }
+
+    private void LoadSettingsUi()
+    {
+        var cfg = AppConfig.Load();
+        LbExcludes.Items.Clear();
+        foreach (var ex in cfg.Excludes) LbExcludes.Items.Add(ex);
+        CbAutostart.IsChecked = AppConfig.IsAutostartEnabled;
+        CbUsageDetail.IsChecked = cfg.UsageDetail;
+        string exe = AppConfig.FindCollectorExe();
+        TbCollectorExe.Text = exe.Length > 0 ? exe : "";
+        TbSettingsStatus.Text = $"설정 파일: {AppConfig.ConfigPath}";
+    }
+
+    private void AddExclude_Click(object sender, RoutedEventArgs e)
+    {
+        string val = TbNewExclude.Text.Trim();
+        if (val.Length == 0) return;
+        foreach (var item in LbExcludes.Items)
+            if (string.Equals(item?.ToString(), val, StringComparison.OrdinalIgnoreCase)) { TbNewExclude.Clear(); return; }
+        LbExcludes.Items.Add(val);
+        TbNewExclude.Clear();
+    }
+
+    private void RemoveExclude_Click(object sender, RoutedEventArgs e)
+    {
+        if (LbExcludes.SelectedItem is string sel) LbExcludes.Items.Remove(sel);
+    }
+
+    private void BrowseCollector_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog { Filter = "home-usage.exe|home-usage.exe|exe (*.exe)|*.exe" };
+        if (dlg.ShowDialog() == true) TbCollectorExe.Text = dlg.FileName;
+    }
+
+    private void SaveSettings_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var cfg = AppConfig.Load();
+            cfg.DbPath = TbDbPath.Text.Trim();
+            cfg.UsageDetail = CbUsageDetail.IsChecked == true;
+            cfg.Excludes.Clear();
+            foreach (var item in LbExcludes.Items) cfg.Excludes.Add(item?.ToString() ?? "");
+            cfg.Save();
+            string exe = TbCollectorExe.Text.Trim();
+            if (CbAutostart.IsChecked == true && exe.Length == 0)
+            {
+                TbSettingsStatus.Text = "자동 시작에는 수집기 exe 경로가 필요합니다";
+                return;
+            }
+            AppConfig.SetAutostart(CbAutostart.IsChecked == true, exe, cfg.DbPath);
+            TbSettingsStatus.Text = $"저장됨 · 자동시작 {(CbAutostart.IsChecked == true ? "ON" : "OFF")} · 예외 {cfg.Excludes.Count}개";
+        }
+        catch (Exception ex)
+        {
+            TbSettingsStatus.Text = "저장 실패: " + ex.Message;
+        }
     }
 
     private static string FindDb()

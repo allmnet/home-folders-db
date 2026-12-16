@@ -1,9 +1,10 @@
 <Window x:Class="HomeCleanupUi.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Home Cleanup DB" Height="760" Width="1220" MinHeight="520" MinWidth="900">
+        Title="Home Cleanup DB" Height="780" Width="1220" MinHeight="520" MinWidth="900">
     <Grid Margin="10">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
@@ -29,11 +30,40 @@
             <TextBox x:Name="TbMinMb" Text="10" Width="48" Margin="0,0,4,6" TextChanged="Filter_Changed"/>
             <TextBlock Text="MB" Margin="0,0,14,6" VerticalAlignment="Center"/>
             <TextBlock Text="검색" Margin="0,0,4,6" VerticalAlignment="Center"/>
-            <TextBox x:Name="TbSearch" Width="220" Margin="0,0,0,6" TextChanged="Filter_Changed"/>
+            <TextBox x:Name="TbSearch" Width="220" Margin="0,0,14,6" TextChanged="Filter_Changed"/>
+            <Button Content="설정" Width="60" Height="24" Click="ToggleSettings_Click"/>
         </WrapPanel>
 
+        <!-- 설정 패널 -->
+        <Border x:Name="SettingsPanel" Grid.Row="2" BorderBrush="#CCC" BorderThickness="1" CornerRadius="4"
+                Padding="8" Margin="0,0,0,8" Visibility="Collapsed">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,4">
+                    <TextBlock Text="예외 경로 (수집기가 무시할 경로)" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <Button DockPanel.Dock="Right" Content="제거" Width="60" Margin="6,0,0,0" Click="RemoveExclude_Click"/>
+                    <Button DockPanel.Dock="Right" Content="추가" Width="60" Margin="6,0,0,0" Click="AddExclude_Click"/>
+                    <TextBox x:Name="TbNewExclude" Margin="8,0,0,0" VerticalContentAlignment="Center"/>
+                </DockPanel>
+                <ListBox x:Name="LbExcludes" Height="84" FontFamily="Consolas"/>
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <CheckBox x:Name="CbAutostart" Content="로그온 시 자동 시작 (home-usage)" Margin="0,0,18,0" VerticalAlignment="Center"/>
+                    <CheckBox x:Name="CbUsageDetail" Content="마지막 사용 시각/HIT 기록 (--usage-detail)" VerticalAlignment="Center"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <TextBlock Text="수집기 exe:" VerticalAlignment="Center"/>
+                    <TextBox x:Name="TbCollectorExe" Width="460" Margin="6,0,6,0" VerticalContentAlignment="Center"/>
+                    <Button Content="찾아보기..." Width="86" Click="BrowseCollector_Click"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                    <Button Content="설정 저장" Width="90" Click="SaveSettings_Click"/>
+                    <Button Content="닫기" Width="60" Margin="6,0,0,0" Click="ToggleSettings_Click"/>
+                    <TextBlock x:Name="TbSettingsStatus" Margin="10,0,0,0" VerticalAlignment="Center" Foreground="#555"/>
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
         <!-- 폴더 목록 -->
-        <DataGrid x:Name="Grid" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True"
+        <DataGrid x:Name="Grid" Grid.Row="3" AutoGenerateColumns="False" IsReadOnly="True"
                   SelectionMode="Extended" CanUserSortColumns="True"
                   SelectionChanged="Grid_SelectionChanged" MouseDoubleClick="Grid_MouseDoubleClick">
             <DataGrid.Columns>
@@ -49,14 +79,14 @@
         </DataGrid>
 
         <!-- 상세 -->
-        <Border Grid.Row="3" BorderBrush="#DDD" BorderThickness="0,1,0,0" Margin="0,6,0,6" Padding="0,6,0,0">
+        <Border Grid.Row="4" BorderBrush="#DDD" BorderThickness="0,1,0,0" Margin="0,6,0,6" Padding="0,6,0,0">
             <ScrollViewer Height="96" VerticalScrollBarVisibility="Auto">
                 <TextBlock x:Name="TbDetails" TextWrapping="Wrap" FontFamily="Consolas, Malgun Gothic" FontSize="12"/>
             </ScrollViewer>
         </Border>
 
         <!-- 액션 -->
-        <DockPanel Grid.Row="4">
+        <DockPanel Grid.Row="5">
             <Button DockPanel.Dock="Right" Content="선택 항목 휴지통으로 보내기" Width="200" Padding="6"
                     Background="#FDE7E9" Click="DeleteSelected_Click"/>
             <TextBlock x:Name="TbStatus" VerticalAlignment="Center" Text="준비"/>

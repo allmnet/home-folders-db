@@ -718,6 +718,15 @@ int wmain(int argc, wchar_t **argv) {
 }
 
 static int collector_main(int argc, wchar_t **argv) {
+    // 단일 인스턴스: 서비스(세션 0)와 사용자 실행(세션 1+)을 모두 막기 위해 Global 뮤텍스를 쓴다.
+    // Global 생성 권한이 없으면 세션 내 Local 뮤텍스로 폴백한다.
+    HANDLE instance = CreateMutexW(nullptr, FALSE, L"Global\\home-usage-collector");
+    if (!instance) instance = CreateMutexW(nullptr, FALSE, L"home-usage-collector");
+    if (instance && GetLastError() == ERROR_ALREADY_EXISTS) {
+        logf("another home-usage collector is already running; exiting");
+        return 0;
+    }
+
     Options opt;
     wchar_t home[MAX_PATH];
     DWORD home_len = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);

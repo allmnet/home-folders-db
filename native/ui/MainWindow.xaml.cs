@@ -67,6 +67,8 @@ public partial class MainWindow : Window
     private System.Windows.Forms.ToolStripMenuItem? _collectorItem;
     private System.Windows.Forms.ToolStripMenuItem? _autostartItem;
     private bool _reallyExit;
+    private bool _svcInitial;
+    private bool _mcpInitial;
 
     public MainWindow()
     {
@@ -247,6 +249,8 @@ public partial class MainWindow : Window
         foreach (var ex in cfg.Excludes) LbExcludes.Items.Add(ex);
         CbAutostart.IsChecked = AppConfig.IsAutostartEnabled;
         CbUsageDetail.IsChecked = cfg.UsageDetail;
+        CbService.IsChecked = _svcInitial = ServiceControl.Exists();
+        CbMcp.IsChecked = _mcpInitial = McpConfig.IsEnabled();
         string exe = AppConfig.FindCollectorExe();
         TbCollectorExe.Text = exe.Length > 0 ? exe : "";
         TbSettingsStatus.Text = $"설정 파일: {AppConfig.ConfigPath}";
@@ -290,7 +294,33 @@ public partial class MainWindow : Window
                 return;
             }
             AppConfig.SetAutostart(CbAutostart.IsChecked == true, exe, cfg.DbPath);
-            TbSettingsStatus.Text = $"저장됨 · 자동시작 {(CbAutostart.IsChecked == true ? "ON" : "OFF")} · 예외 {cfg.Excludes.Count}개";
+            string status = $"저장됨 · 자동시작 {(CbAutostart.IsChecked == true ? "ON" : "OFF")} · 예외 {cfg.Excludes.Count}개";
+
+            // MCP 활성화 토글: 켜면 OpenCode 설정에 등록되어 바로 사용 가능
+            if (CbMcp.IsChecked != _mcpInitial)
+            {
+                status += " · " + McpConfig.SetEnabled(CbMcp.IsChecked == true, McpConfig.FindHomeDbExe(), cfg.DbPath);
+                _mcpInitial = CbMcp.IsChecked == true;
+            }
+            // 서비스 설치/제거: UAC 승인 창이 뜬다
+            if (CbService.IsChecked != _svcInitial)
+            {
+                if (exe.Length == 0) status += " · 서비스 변경 실패: 수집기 exe 경로 필요";
+                else
+                {
+                    ServiceControl.SetInstalled(CbService.IsChecked == true, exe, cfg.DbPath);
+                    status += " · 서비스 변경 요청됨 (UAC 승인 후 적용)";
+                    _svcInitial = CbService.IsChecked == true;
+                    if (CbService.IsChecked == true)
+                    {
+                        // 서비스와 로그온 자동시작을 동시에 켜지 않는다 (중복 실행 방지, 뮤텍스와 이중 안전장치)
+                        AppConfig.SetAutostart(false, exe, cfg.DbPath);
+                        CbAutostart.IsChecked = false;
+                        status += " · 로그온 자동시작은 해제됨";
+                    }
+                }
+            }
+            TbSettingsStatus.Text = status;
         }
         catch (Exception ex)
         {
@@ -440,7 +470,7 @@ public partial class MainWindow : Window
             TbStatus.Text = blocked.Count > 0 ? "선택 항목이 모두 사용 중이라 보낼 수 없습니다" : "선택된 항목이 없습니다";
             return;
         }
-        var ok = MessageBox.Show(
+        var ok = System.Windows.MessageBox.Show(
             $"{targets.Count}개 항목 ({FolderItem.Human(targets.Sum(i => i.SizeBytes))})을 휴지통으로 보낼까요?\n" +
             "휴지통에서 복원할 수 있습니다.",
             "확인", MessageBoxButton.YesNo, MessageBoxImage.Warning);

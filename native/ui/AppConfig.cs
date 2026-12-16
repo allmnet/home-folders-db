@@ -130,7 +130,7 @@ public static class Cli
         if (args.Length == 0) return false;
         string cmd = args[0].ToLowerInvariant();
         if (cmd is not ("--print-config" or "--set-autostart" or "--add-exclude" or "--remove-exclude"
-                       or "--set-usage-detail" or "--set-db"))
+                       or "--set-usage-detail" or "--set-db" or "--mcp" or "--service-status"))
             return false;
         if (!AttachConsole(unchecked((uint)-1))) AllocConsole();
         for (int i = 0; i + 1 < args.Length; i++)
@@ -144,6 +144,17 @@ public static class Cli
                 Console.WriteLine($"usage_detail={(cfg.UsageDetail ? 1 : 0)}");
                 foreach (var e in cfg.Excludes) Console.WriteLine($"exclude={e}");
                 Console.WriteLine($"autostart={AppConfig.GetAutostartCommand() ?? "(off)"}");
+                Console.WriteLine($"mcp_home_db={(McpConfig.IsEnabled() ? "on" : "off")}");
+                Console.WriteLine($"service_installed={(ServiceControl.Exists() ? "yes" : "no")}");
+                break;
+            case "--mcp":
+            {
+                bool on = args[1] is "on" or "1" or "true";
+                Console.WriteLine(McpConfig.SetEnabled(on, McpConfig.FindHomeDbExe(), cfg.DbPath));
+                break;
+            }
+            case "--service-status":
+                Console.WriteLine($"service_installed={(ServiceControl.Exists() ? "yes" : "no")}");
                 break;
             case "--set-autostart":
             {

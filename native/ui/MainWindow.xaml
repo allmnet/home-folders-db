@@ -50,6 +50,10 @@
                     <CheckBox x:Name="CbUsageDetail" Content="마지막 사용 시각/HIT 기록 (--usage-detail)" VerticalAlignment="Center"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <CheckBox x:Name="CbService" Content="부팅 시 서비스로 실행 (관리자 승인 필요)" Margin="0,0,18,0" VerticalAlignment="Center"/>
+                    <CheckBox x:Name="CbMcp" Content="MCP 활성화 (OpenCode에서 바로 사용)" VerticalAlignment="Center"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <TextBlock Text="수집기 exe:" VerticalAlignment="Center"/>
                     <TextBox x:Name="TbCollectorExe" Width="460" Margin="6,0,6,0" VerticalContentAlignment="Center"/>
                     <Button Content="찾아보기..." Width="86" Click="BrowseCollector_Click"/>

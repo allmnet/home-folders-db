@@ -159,6 +159,44 @@ AI가 이 JSON과 대조해 "이 폴더는 X 프로그램의 Y 데이터"를 근
 발행 후 `record_tistory.py`로 `post_id`를 DB에 연결한다. 로컬 경로가 섞이므로
 기본 전제는 **비공개(private)** 발행이다.
 
+## Native apps (선택): 상주 수집기 + UI
+
+| 경로 | 스택 | 역할 |
+|---|---|---|
+| `native/core` | C++ (Win32, 의존성 없음) | 상주 수집기 `home-usage.exe`: ReadDirectoryChangesW 이벤트 구동, Restart Manager 귀속, IDLE 우선순위+EcoQoS, winsqlite3.dll 사용 |
+| `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세, 휴지통 보내기, 설정 패널(예외 경로·자동 시작) |
+
+빌드:
+
+```powershell
+cmake -S native/core -B native/core/build -A x64
+cmake --build native/core/build --config Release
+dotnet build native/ui -c Release
+```
+
+공유 설정 `%LOCALAPPDATA%\home-folders-db\home-usage.ini` (수집기·UI 공용):
+
+```ini
+db=C:\path\to\data\home_folders.db
+log=%LOCALAPPDATA%\home-folders-db\home-usage.log
+usage_detail=0
+exclude=C:\Windows\Temp
+```
+
+- `exclude=` 는 반복 가능. 하나도 없으면 `%TEMP%`, `%TMP%`, `C:\Windows\Temp` 가 기본 제외된다.
+- 자동 시작은 UI 설정 패널 또는
+  `home-cleanup-ui.exe --set-autostart on` 으로 `HKCU\...\Run` 에 등록한다.
+- 수집기는 이벤트 버퍼가 넘치면 `scan_requests` 테이블에 재스캔 요청을 남긴다.
+
+## Tests / CI
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+orphan 판정 규칙(사용중 제외·컨테이너 제외·exe 가드·스냅샷 확정)을 fixture DB로 고정한다.
+GitHub Actions(`.github/workflows/ci.yml`)가 Python 테스트, C++ 코어, C# UI 빌드를 모두 확인한다.
+
 ## Privacy / safety
 
 - 스캔은 정션(reparse point)을 따라가지 않고, 자격증명 파일(`.ssh`, `.azure` 등)의

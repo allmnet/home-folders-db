@@ -32,6 +32,18 @@ public class FolderItem
     public string SizeHuman => Human(SizeBytes);
     public string LastActivity => (LastUsedAt ?? NewestMtime ?? "-")[..Math.Min(16, (LastUsedAt ?? NewestMtime ?? "-").Length)];
 
+    public string RecentUse
+    {
+        get
+        {
+            if (LastUsedAt is null || !DateTime.TryParse(LastUsedAt, out var t)) return "";
+            var age = DateTime.Now - t;
+            return age < TimeSpan.FromMinutes(5) ? "● 최근"
+                 : age < TimeSpan.FromHours(1) ? "1시간 내"
+                 : age < TimeSpan.FromDays(1) ? "오늘" : "";
+        }
+    }
+
     public static string Human(long n)
     {
         string[] units = { "B", "KB", "MB", "GB", "TB" };
@@ -58,9 +70,45 @@ public partial class MainWindow : Window
         var cfg = AppConfig.Load();
         _dbPath = File.Exists(cfg.DbPath) ? cfg.DbPath : FindDb();
         TbDbPath.Text = _dbPath;
+        // 지난번 필터 상태 복원 (_ready 전이라 이벤트는 무시됨)
+        TbDays.Text = cfg.FilterDays.ToString();
+        TbMinMb.Text = cfg.FilterMinMb.ToString();
+        CbStale.IsChecked = cfg.FilterStale;
+        CbOrphanOnly.IsChecked = cfg.FilterOrphanOnly;
+        CbExcludeInUse.IsChecked = cfg.FilterExcludeInUse;
+        TbSearch.Text = cfg.FilterSearch;
         Grid.ItemsSource = _view;
         _ready = true;
         LoadData();
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        try
+        {
+            var cfg = AppConfig.Load();
+            cfg.FilterDays = int.TryParse(TbDays.Text, out int d) ? d : cfg.FilterDays;
+            cfg.FilterMinMb = int.TryParse(TbMinMb.Text, out int m) ? m : cfg.FilterMinMb;
+            cfg.FilterStale = CbStale.IsChecked == true;
+            cfg.FilterOrphanOnly = CbOrphanOnly.IsChecked == true;
+            cfg.FilterExcludeInUse = CbExcludeInUse.IsChecked == true;
+            cfg.FilterSearch = TbSearch.Text;
+            cfg.Save();
+        }
+        catch
+        {
+            // 설정 저장 실패가 종료를 막지 않는다
+        }
+        base.OnClosing(e);
+    }
+
+    private void Grid_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == System.Windows.Input.Key.Delete)
+        {
+            DeleteSelected_Click(sender, e);
+            e.Handled = true;
+        }
     }
 
     // ------------------------------------------------------------------ 설정 패널
@@ -242,7 +290,9 @@ public partial class MainWindow : Window
             $"판정: {it.OrphanTier ?? "-"} {(it.OrphanReasons is null ? "" : "— " + it.OrphanReasons)}";
     }
 
-    private void Grid_MouseDoubleClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void Grid_MouseDoubleClick(object sender, System.Windows.Input.MouseButtonEventArgs e) => OpenFolder_Click(sender, e);
+
+    private void OpenFolder_Click(object sender, RoutedEventArgs e)
     {
         if (Grid.SelectedItem is FolderItem it && Directory.Exists(it.Path))
             Process.Start(new ProcessStartInfo("explorer.exe", $"\"{it.Path}\"") { UseShellExecute = true });

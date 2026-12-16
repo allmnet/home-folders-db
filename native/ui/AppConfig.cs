@@ -15,8 +15,17 @@ public class AppConfig
 
     public string DbPath { get; set; } = "";
     public string Root { get; set; } = "";
+    public string LogPath { get; set; } = "";
     public bool UsageDetail { get; set; }
     public List<string> Excludes { get; } = new();
+
+    // UI 필터 상태 (창을 닫아도 유지)
+    public int FilterDays { get; set; } = 90;
+    public int FilterMinMb { get; set; } = 10;
+    public bool FilterStale { get; set; } = true;
+    public bool FilterOrphanOnly { get; set; }
+    public bool FilterExcludeInUse { get; set; } = true;
+    public string FilterSearch { get; set; } = "";
 
     public static string DefaultConfigPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -41,8 +50,15 @@ public class AppConfig
             {
                 case "db": cfg.DbPath = Environment.ExpandEnvironmentVariables(val); break;
                 case "root": cfg.Root = Environment.ExpandEnvironmentVariables(val); break;
+                case "log": cfg.LogPath = Environment.ExpandEnvironmentVariables(val); break;
                 case "usage_detail": cfg.UsageDetail = val is "1" or "true" or "True"; break;
                 case "exclude": cfg.Excludes.Add(Environment.ExpandEnvironmentVariables(val)); break;
+                case "filter_days": cfg.FilterDays = int.TryParse(val, out var fd) ? fd : cfg.FilterDays; break;
+                case "filter_min_mb": cfg.FilterMinMb = int.TryParse(val, out var fm) ? fm : cfg.FilterMinMb; break;
+                case "filter_stale": cfg.FilterStale = val is "1" or "true"; break;
+                case "filter_orphan_only": cfg.FilterOrphanOnly = val is "1" or "true"; break;
+                case "filter_exclude_in_use": cfg.FilterExcludeInUse = val is "1" or "true"; break;
+                case "filter_search": cfg.FilterSearch = val; break;
             }
         }
         return cfg;
@@ -54,9 +70,16 @@ public class AppConfig
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var lines = new List<string> { "# home-usage / home-cleanup-ui 공유 설정", $"db={DbPath}" };
         if (!string.IsNullOrWhiteSpace(Root)) lines.Add($"root={Root}");
+        if (!string.IsNullOrWhiteSpace(LogPath)) lines.Add($"log={LogPath}");
         lines.Add($"usage_detail={(UsageDetail ? 1 : 0)}");
         foreach (var e in Excludes.Distinct(StringComparer.OrdinalIgnoreCase))
             lines.Add($"exclude={e}");
+        lines.Add($"filter_days={FilterDays}");
+        lines.Add($"filter_min_mb={FilterMinMb}");
+        lines.Add($"filter_stale={(FilterStale ? 1 : 0)}");
+        lines.Add($"filter_orphan_only={(FilterOrphanOnly ? 1 : 0)}");
+        lines.Add($"filter_exclude_in_use={(FilterExcludeInUse ? 1 : 0)}");
+        lines.Add($"filter_search={FilterSearch}");
         File.WriteAllLines(path, lines);
     }
 

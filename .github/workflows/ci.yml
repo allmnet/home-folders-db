@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python compile check
+        shell: pwsh
+        run: |
+          python -m py_compile scan.py db_query.py query.py mcp_server.py tistory_export.py known_mappings.py export_mappings.py
+
+      - name: Python unit tests
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build C# UI
+        shell: pwsh
+        run: dotnet build native/ui -c Release
+
+      - name: Build C++ core
+        shell: pwsh
+        run: |
+          cmake -S native/core -B native/core/build -A x64
+          cmake --build native/core/build --config Release

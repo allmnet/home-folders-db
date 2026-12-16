@@ -64,14 +64,21 @@
 
         <!-- 폴더 목록 -->
         <DataGrid x:Name="Grid" Grid.Row="3" AutoGenerateColumns="False" IsReadOnly="True"
-                  SelectionMode="Extended" CanUserSortColumns="True"
+                  SelectionMode="Extended" CanUserSortColumns="True" KeyDown="Grid_KeyDown"
                   SelectionChanged="Grid_SelectionChanged" MouseDoubleClick="Grid_MouseDoubleClick">
+            <DataGrid.ContextMenu>
+                <ContextMenu>
+                    <MenuItem Header="폴더 열기" Click="OpenFolder_Click"/>
+                    <MenuItem Header="휴지통으로 보내기 (Delete)" Click="DeleteSelected_Click"/>
+                </ContextMenu>
+            </DataGrid.ContextMenu>
             <DataGrid.Columns>
                 <DataGridTextColumn Header="이름" Binding="{Binding Name}" Width="150"/>
                 <DataGridTextColumn Header="경로" Binding="{Binding Path}" Width="*"/>
                 <DataGridTextColumn Header="프로그램" Binding="{Binding BestProgram}" Width="180"/>
                 <DataGridTextColumn Header="크기" Binding="{Binding SizeHuman}" SortMemberPath="SizeBytes" Width="80"/>
                 <DataGridTextColumn Header="마지막 사용" Binding="{Binding LastActivity}" Width="130"/>
+                <DataGridTextColumn Header="최근" Binding="{Binding RecentUse}" Width="64"/>
                 <DataGridTextColumn Header="판정" Binding="{Binding OrphanTier}" Width="110"/>
                 <DataGridTextColumn Header="권고" Binding="{Binding CleanupAction}" Width="110"/>
                 <DataGridCheckBoxColumn Header="사용중" Binding="{Binding InUseNow}" Width="60"/>

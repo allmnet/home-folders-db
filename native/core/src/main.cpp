@@ -86,12 +86,37 @@ static sqlite_destructor SQLITE_TRANSIENT_ = reinterpret_cast<sqlite_destructor>
 
 static void log_line(const std::string &s) { std::fprintf(stderr, "%s\n", s.c_str()); }
 
+static FILE *g_log_file = nullptr;
+
+// 로그 파일 (1MB 넘으면 .1 로 회전 후 새로 시작)
+static void open_log_file(const std::wstring &path) {
+    if (path.empty()) return;
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr) &&
+        (attr.nFileSizeHigh > 0 || attr.nFileSizeLow > 1024 * 1024)) {
+        std::wstring old = path + L".1";
+        MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    FILE *f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"ab") == 0) g_log_file = f;
+}
+
 static void logf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     std::vfprintf(stderr, fmt, ap);
     va_end(ap);
     std::fputc('\n', stderr);
+    if (g_log_file) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        std::fprintf(g_log_file, "%04d-%02d-%02d %02d:%02d:%02d ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        va_start(ap, fmt);
+        std::vfprintf(g_log_file, fmt, ap);
+        va_end(ap);
+        std::fputc('\n', g_log_file);
+        std::fflush(g_log_file);
+    }
 }
 
 struct Sqlite {
@@ -254,6 +279,7 @@ struct Options {
     std::wstring root;             // 기본 %USERPROFILE%
     bool usage_detail = false;
     bool hide_console = false;
+    std::wstring log_path;
     int runtime_sec = 0;          // 0 = 계속 실행
     int interval_sec = 10;       // 배치 주기
     int attribution_ttl_sec = 120;
@@ -283,7 +309,7 @@ static std::wstring normalize_path_key(const std::wstring &p) {
 }
 
 struct IniConfig {
-    std::wstring db, root;
+    std::wstring db, root, log;
     int usage_detail = -1; // -1 = 미지정
     std::vector<std::wstring> excludes;
 };
@@ -310,6 +336,7 @@ static IniConfig load_ini(const std::wstring &path) {
         std::wstring val = trim_w(wline.substr(eq + 1));
         if (key == L"db") cfg.db = expand_env(val);
         else if (key == L"root") cfg.root = expand_env(val);
+        else if (key == L"log") cfg.log = expand_env(val);
         else if (key == L"usage_detail") cfg.usage_detail = (val == L"1" || lower_w(val) == L"true") ? 1 : 0;
         else if (key == L"exclude") cfg.excludes.push_back(normalize_path_key(val));
     }
@@ -331,7 +358,9 @@ public:
                 "CREATE TABLE IF NOT EXISTS program_folder_usage ("
                 " program_id INTEGER NOT NULL, folder_id INTEGER NOT NULL,"
                 " first_seen_at TEXT NOT NULL, last_seen_at TEXT, hits INTEGER NOT NULL DEFAULT 0,"
-                " PRIMARY KEY (program_id, folder_id));"))
+                " PRIMARY KEY (program_id, folder_id));")
+            || !db_.run("CREATE TABLE IF NOT EXISTS scan_requests ("
+                        " id INTEGER PRIMARY KEY, kind TEXT NOT NULL, requested_at TEXT NOT NULL, note TEXT);"))
             return false;
         reload_folders();
         return true;
@@ -380,6 +409,18 @@ public:
     }
 
     void set_excludes(std::vector<std::wstring> excludes) { excludes_low_ = std::move(excludes); }
+
+    void request_scan(const std::string &kind, const std::string &note) {
+        sqlite3_stmt *st = nullptr;
+        if (db_.prepare_v2(db_.db, "INSERT INTO scan_requests(kind,requested_at,note) VALUES(?,?,?)", -1, &st, nullptr) != SQLITE_OK_)
+            return;
+        std::string ts = now_iso();
+        db_.bind_text(st, 1, kind.c_str(), (int)kind.size(), SQLITE_TRANSIENT_);
+        db_.bind_text(st, 2, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+        db_.bind_text(st, 3, note.c_str(), (int)note.size(), SQLITE_TRANSIENT_);
+        db_.step(st);
+        db_.finalize(st);
+    }
 
     bool is_excluded(const std::wstring &low) const {
         if (!self_db_low_.empty() && low.compare(0, self_db_low_.size(), self_db_low_) == 0) return true;
@@ -555,7 +596,8 @@ static int watch(UsageCollector &collector, const Options &opt) {
             DWORD bytes = 0;
             if (!GetOverlappedResult(h, &ov, &bytes, FALSE)) break;
             if (bytes == 0) {
-                logf("buffer overflow: events lost, rescanning is recommended");
+                logf("buffer overflow: events lost, requesting rescan");
+                collector.request_scan("events_lost", "ReadDirectoryChangesW buffer overflow - 일부 이벤트 유실, 전체 재스캔 권장");
             } else {
                 BYTE *p = buffer.data();
                 for (;;) {
@@ -604,6 +646,7 @@ int wmain(int argc, wchar_t **argv) {
     IniConfig cfg = config_path.empty() ? IniConfig{} : load_ini(config_path);
     if (!cfg.db.empty()) opt.db_path = cfg.db;
     if (!cfg.root.empty()) opt.root = cfg.root;
+    if (!cfg.log.empty()) opt.log_path = cfg.log;
     if (cfg.usage_detail == 1) opt.usage_detail = true;
     std::vector<std::wstring> excludes = cfg.excludes;
     bool root_from_cli = false;
@@ -617,13 +660,14 @@ int wmain(int argc, wchar_t **argv) {
         else if (a == L"--usage-detail") opt.usage_detail = true;
         else if (a == L"--exclude") excludes.push_back(normalize_path_key(next()));
         else if (a == L"--hide") opt.hide_console = true;
+        else if (a == L"--log") opt.log_path = expand_env(next());
         else if (a == L"--runtime") opt.runtime_sec = _wtoi(next().c_str());
         else if (a == L"--interval") opt.interval_sec = (std::max)(1, (int)_wtoi(next().c_str()));
         else if (a == L"--verbose") g_verbose = true;
         else if (a == L"--help" || a == L"-h") {
             std::fwprintf(stdout,
                           L"home-usage [--config ini] [--db db] [--root dir] [--exclude path]... "
-                          L"[--usage-detail] [--hide] [--runtime sec] [--interval sec] [--verbose]\n");
+                          L"[--usage-detail] [--hide] [--log file] [--runtime sec] [--interval sec] [--verbose]\n");
             return 0;
         }
     }
@@ -634,6 +678,11 @@ int wmain(int argc, wchar_t **argv) {
             excludes.push_back(normalize_path_key(def));
     }
     opt.excludes = excludes;
+    if (!opt.log_path.empty()) {
+        size_t pos = opt.log_path.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) CreateDirectoryW(opt.log_path.substr(0, pos).c_str(), nullptr);
+        open_log_file(opt.log_path);
+    }
     if (opt.hide_console && GetConsoleWindow()) ShowWindow(GetConsoleWindow(), SW_HIDE);
     if (opt.root.empty()) {
         logf("USERPROFILE not set; pass --root");

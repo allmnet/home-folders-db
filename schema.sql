@@ -163,6 +163,14 @@ CREATE TABLE IF NOT EXISTS folder_flags (
     updated_at  TEXT NOT NULL
 );
 
+-- 수집기가 요청한 후속 작업 (예: 이벤트 버퍼 오버플로 -> 재스캔 필요)
+CREATE TABLE IF NOT EXISTS scan_requests (
+    id           INTEGER PRIMARY KEY,
+    kind         TEXT NOT NULL,     -- events_lost | rescan | ...
+    requested_at TEXT NOT NULL,
+    note         TEXT
+);
+
 -- ---------------------------------------------------------------- Tistory 연결
 -- 한 행 = 이 DB 의 한 엔트리를 Tistory 글 하나로 발행한 기록
 -- mode: index(전체 지도 글 1개) | folder(폴더별 글) | program(프로그램별 글)

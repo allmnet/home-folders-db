@@ -50,6 +50,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<FolderItem> _view = new();
     private List<FolderItem> _all = new();
     private string _dbPath = "";
+    private bool _ready; // XAML 초기화 중 이벤트가 먼저 오는 것을 막는다
 
     public MainWindow()
     {
@@ -57,6 +58,7 @@ public partial class MainWindow : Window
         _dbPath = FindDb();
         TbDbPath.Text = _dbPath;
         Grid.ItemsSource = _view;
+        _ready = true;
         LoadData();
     }
 
@@ -134,6 +136,7 @@ public partial class MainWindow : Window
 
     private void ApplyFilters()
     {
+        if (!_ready) return;
         IEnumerable<FolderItem> q = _all;
         if (CbExcludeInUse.IsChecked == true) q = q.Where(i => !i.InUseNow);
         if (CbOrphanOnly.IsChecked == true) q = q.Where(i => i.OrphanTier != null);

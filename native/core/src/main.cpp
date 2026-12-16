@@ -229,11 +229,15 @@ static std::vector<std::wstring> processes_using(const std::wstring &file) {
             rc = RmGetList(session, &needed, &count, info.data(), &reason);
             if (g_verbose) logf("[rm] second RmGetList rc=%lu count=%u", rc, count);
             if (rc == ERROR_SUCCESS) {
+                static const std::set<std::wstring> system_names = {
+                    L"System", L"Registry", L"MemCompression", L"Idle", L"smss.exe", L"csrss.exe"};
                 for (UINT i = 0; i < count; ++i) {
-                    std::wstring exe = exe_of_process(info[i].Process.dwProcessId);
+                    DWORD pid = info[i].Process.dwProcessId;
+                    if (pid <= 4) continue; // 커널/System 핸들은 프로그램 귀속 대상이 아니다
+                    std::wstring exe = exe_of_process(pid);
                     std::wstring name = exe.empty() ? std::wstring(info[i].strAppName) : basename_of(exe);
-                    if (g_verbose) logf("[rm] pid=%lu name=%ls", info[i].Process.dwProcessId, name.c_str());
-                    if (!name.empty()) out.push_back(name);
+                    if (g_verbose) logf("[rm] pid=%lu name=%ls", pid, name.c_str());
+                    if (!name.empty() && !system_names.count(name)) out.push_back(name);
                 }
             }
         }
@@ -341,21 +345,30 @@ public:
                 for (auto &p : it->second.programs) folder_programs[folder_id].insert(p);
                 continue;
             }
+            // 최근 귀속 실패 폴더는 30초간 Restart Manager 재시도를 생략한다 (비용 억제)
+            bool recent_fail = attrib_fail_.count(folder_id) &&
+                               now - attrib_fail_[folder_id] < std::chrono::seconds(30);
             // 비용 제한: 폴더당 최대 3개 파일만 귀속 시도 (Restart Manager 호출은 수 ms)
             std::set<std::wstring> names;
-            int tries = 0;
-            for (auto &path : paths) {
-                if (tries++ >= 3 || !names.empty()) break;
-                for (auto &n : processes_using(path)) names.insert(n);
+            if (!recent_fail) {
+                int tries = 0;
+                for (auto &path : paths) {
+                    if (tries++ >= 3 || !names.empty()) break;
+                    for (auto &n : processes_using(path)) names.insert(n);
+                }
             }
             if (!names.empty()) {
                 attrib_cache_[folder_id] = {now, names};
+                attrib_fail_.erase(folder_id);
                 for (auto &n : names) folder_programs[folder_id].insert(n);
-            } else if (it != attrib_cache_.end()) {
-                // 파일이 이미 삭제된 경우 등: 같은 폴더의 직전 귀속을 재사용
-                for (auto &p : it->second.programs) folder_programs[folder_id].insert(p);
-            } else if (g_verbose) {
-                logf("[use] no attribution for folder_id=%lld (%zu files)", folder_id, paths.size());
+            } else {
+                attrib_fail_[folder_id] = now;
+                if (it != attrib_cache_.end()) {
+                    // 파일이 이미 삭제된 경우 등: 같은 폴더의 직전 귀속을 재사용
+                    for (auto &p : it->second.programs) folder_programs[folder_id].insert(p);
+                } else if (g_verbose) {
+                    logf("[use] no attribution for folder_id=%lld (%zu files)", folder_id, paths.size());
+                }
             }
         }
         if (folder_programs.empty()) return;
@@ -430,6 +443,7 @@ private:
     std::chrono::steady_clock::time_point last_folder_reload_{};
     std::unordered_map<std::string, long long> program_ids_;
     std::unordered_map<long long, CacheEntry> attrib_cache_;
+    std::unordered_map<long long, std::chrono::steady_clock::time_point> attrib_fail_;
 };
 
 // ------------------------------------------------------------------ 저부하 설정

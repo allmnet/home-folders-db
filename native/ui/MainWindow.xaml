@@ -40,7 +40,7 @@
                 <DataGridTextColumn Header="이름" Binding="{Binding Name}" Width="150"/>
                 <DataGridTextColumn Header="경로" Binding="{Binding Path}" Width="*"/>
                 <DataGridTextColumn Header="프로그램" Binding="{Binding BestProgram}" Width="180"/>
-                <DataGridTextColumn Header="크기" Binding="{Binding SizeHuman}" Width="80"/>
+                <DataGridTextColumn Header="크기" Binding="{Binding SizeHuman}" SortMemberPath="SizeBytes" Width="80"/>
                 <DataGridTextColumn Header="마지막 사용" Binding="{Binding LastActivity}" Width="130"/>
                 <DataGridTextColumn Header="판정" Binding="{Binding OrphanTier}" Width="110"/>
                 <DataGridTextColumn Header="권고" Binding="{Binding CleanupAction}" Width="110"/>

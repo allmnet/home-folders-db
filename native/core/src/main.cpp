@@ -196,6 +196,8 @@ struct Sqlite {
 // ------------------------------------------------------------------ 공용 유틸
 static bool g_verbose = false;
 static volatile bool g_stop_requested = false; // 서비스 중지 요청
+static HANDLE g_stop_event = nullptr;          // 중지 이벤트 (정의는 서비스 섹션, 사용은 감시 루프)
+static void svc_set_state(DWORD state, DWORD wait_hint);
 
 // 파이썬과 같은 로컬 ISO(콜론 오프셋) 형식의 타임스탬프
 static std::string now_iso() {
@@ -612,18 +614,23 @@ static int watch_all(UsageCollector &collector, const Options &opt) {
     }
     if (roots.empty()) return 1;
     logf("usage_detail=%s, interval=%ds, roots=%zu", opt.usage_detail ? "on" : "off", opt.interval_sec, roots.size());
+    svc_set_state(SERVICE_RUNNING, 0); // 루트가 열린 뒤에야 RUNNING 보고
 
     std::vector<HANDLE> events;
     for (auto &rw : roots) events.push_back(rw.ev);
+    if (g_stop_event) events.push_back(g_stop_event); // 중지 이벤트는 항상 마지막 원소
     auto started = std::chrono::steady_clock::now();
     bool running = true;
 
     while (running) {
         if (g_stop_requested) break; // 서비스 중지 요청
+        const size_t root_count = roots.size(); // 루트가 제거되면 중지 이벤트 위치도 함께 이동한다
         DWORD w = WaitForMultipleObjects((DWORD)events.size(), events.data(), FALSE, (DWORD)opt.interval_sec * 1000);
-        if (w == WAIT_TIMEOUT) {
+        if (g_stop_event && w == WAIT_OBJECT_0 + root_count) {
+            break; // 중지 이벤트 -> 즉시 종료 (interval 대기와 무관)
+        } else if (w == WAIT_TIMEOUT) {
             // 이벤트 없음: 유휴. 종료 조건만 확인한다 (읽기는 계속 pending).
-        } else if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + events.size()) {
+        } else if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + root_count) {
             RootWatch &rw = roots[w - WAIT_OBJECT_0];
             DWORD bytes = 0;
             if (GetOverlappedResult(rw.dir, &rw.ov, &bytes, FALSE)) {
@@ -672,36 +679,52 @@ static int watch_all(UsageCollector &collector, const Options &opt) {
 static SERVICE_STATUS_HANDLE g_svc_status = nullptr;
 static SERVICE_STATUS g_svc_state{};
 
+static void svc_set_state(DWORD state, DWORD wait_hint = 0) {
+    if (!g_svc_status) return;
+    g_svc_state.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_state.dwCurrentState = state;
+    g_svc_state.dwControlsAccepted =
+        (state == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
+    g_svc_state.dwWaitHint = wait_hint;
+    g_svc_state.dwCheckPoint = (state == SERVICE_START_PENDING) ? 1 : 0;
+    SetServiceStatus(g_svc_status, &g_svc_state);
+}
+
 static void WINAPI svc_ctrl_handler(DWORD code) {
     if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN) {
-        g_svc_state.dwCurrentState = SERVICE_STOP_PENDING;
-        SetServiceStatus(g_svc_status, &g_svc_state);
-        g_stop_requested = true; // 감시 루프가 다음 대기 후 종료한다
+        svc_set_state(SERVICE_STOP_PENDING, 30000);
+        g_stop_requested = true;
+        if (g_stop_event) SetEvent(g_stop_event);
     }
 }
 
 static int collector_main(int argc, wchar_t **argv);
 
 static void WINAPI svc_main(DWORD argc, wchar_t **argv) {
-    g_svc_status = RegisterServiceCtrlHandlerW(L"home-usage", svc_ctrl_handler);
+    // SCM 이 넘겨주는 argv[0] 이 서비스 이름이다 (설치 스크립트의 -Name 과 일치해야 한다)
+    const wchar_t *svc_name = (argc > 0 && argv[0] && argv[0][0]) ? argv[0] : L"home-usage";
+    g_svc_status = RegisterServiceCtrlHandlerW(svc_name, svc_ctrl_handler);
     if (!g_svc_status) return;
-    g_svc_state.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-    g_svc_state.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
-    g_svc_state.dwCurrentState = SERVICE_RUNNING;
-    SetServiceStatus(g_svc_status, &g_svc_state);
+    g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    svc_set_state(SERVICE_START_PENDING, 30000);
 
     int rc = collector_main(argc, argv);
 
-    g_svc_state.dwCurrentState = SERVICE_STOPPED;
+    svc_set_state(SERVICE_STOPPED);
     g_svc_state.dwWin32ExitCode = (DWORD)rc;
     SetServiceStatus(g_svc_status, &g_svc_state);
+    if (g_stop_event) CloseHandle(g_stop_event);
 }
 
 // ------------------------------------------------------------------ main
+static std::wstring g_service_name = L"home-usage"; // --service-name 으로 변경 가능 (테이블 수명 유지)
+
 int wmain(int argc, wchar_t **argv) {
+    for (int i = 0; i + 1 < argc; ++i)
+        if (std::wstring(argv[i]) == L"--service-name") g_service_name = argv[i + 1];
     for (int i = 1; i < argc; ++i) {
         if (std::wstring(argv[i]) == L"--service") {
-            SERVICE_TABLE_ENTRYW table[] = {{const_cast<wchar_t *>(L"home-usage"), svc_main}, {nullptr, nullptr}};
+            SERVICE_TABLE_ENTRYW table[] = {{g_service_name.data(), svc_main}, {nullptr, nullptr}};
             if (!StartServiceCtrlDispatcherW(table)) {
                 DWORD err = GetLastError();
                 if (err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
@@ -769,10 +792,14 @@ static int collector_main(int argc, wchar_t **argv) {
         }
     }
     if (opt.roots.empty() && !opt.root.empty()) opt.roots.push_back(opt.root);
-    // 예외 경로가 하나도 없으면 Windows 기본 임시 디렉토리를 제외한다 (부담이 큰 잡음 경로)
+    // 예외 경로가 하나도 없으면 Windows 기본 임시 디렉토리와 자격증명 폴더를 제외한다
     if (excludes.empty()) {
         for (const wchar_t *def : {L"%TEMP%", L"%TMP%", L"C:\\Windows\\Temp"})
             excludes.push_back(normalize_path_key(def));
+        if (!opt.root.empty()) {
+            for (const wchar_t *sub : {L"\\.ssh", L"\\.azure", L"\\.gnupg"})
+                excludes.push_back(normalize_path_key(opt.root + sub));
+        }
     }
     opt.excludes = excludes;
     if (!opt.log_path.empty()) {

@@ -30,17 +30,59 @@ public class FolderItem
     public string? OrphanReasons { get; init; }
 
     public string SizeHuman => Human(SizeBytes);
-    public string LastActivity => (LastUsedAt ?? NewestMtime ?? "-")[..Math.Min(16, (LastUsedAt ?? NewestMtime ?? "-").Length)];
 
-    public string RecentUse
+    private static readonly string HomeDir =
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+    // C:\Users\Han\... 반복을 줄이고 루트 라벨을 붙인다: [Local] AppData\Local\Google
+    public string DisplayPath
     {
         get
         {
-            if (LastUsedAt is null || !DateTime.TryParse(LastUsedAt, out var t)) return "";
-            var age = DateTime.Now - t;
-            return age < TimeSpan.FromMinutes(5) ? "● 최근"
-                 : age < TimeSpan.FromHours(1) ? "1시간 내"
-                 : age < TimeSpan.FromDays(1) ? "오늘" : "";
+            string p = Path;
+            string label = RootType switch
+            {
+                "appdata_local" => "[Local] ",
+                "appdata_roaming" => "[Roaming] ",
+                "appdata_locallow" => "[LocalLow] ",
+                "home" or "home_subdir" or "home_dot_subdir" => "[Home] ",
+                _ => "",
+            };
+            if (p.StartsWith(HomeDir, StringComparison.OrdinalIgnoreCase))
+                p = "%USERPROFILE%" + p.Substring(HomeDir.Length);
+            return label + p;
+        }
+    }
+
+    // 이름만으로는 구분이 안 되는 하위 폴더(target, cache 등)는 부모 폴더명을 함께 보여준다
+    public string DisplayName
+    {
+        get
+        {
+            if (RootType is not ("home_subdir" or "home_dot_subdir")) return Name;
+            var parts = Path.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length >= 2 ? $"{parts[^2]}\\{parts[^1]}" : Name;
+        }
+    }
+
+    public string InUseLabel => InUseNow ? "● 사용 중" : "";
+
+    private DateTime? ActivityTime =>
+        DateTime.TryParse(LastUsedAt ?? NewestMtime, out var t) ? t : null;
+
+    // "2026-08-13 (4개월 전)" 형태. 날짜 부분만으로 상대 표기.
+    public string LastActivity
+    {
+        get
+        {
+            if (ActivityTime is not { } t) return "-";
+            var age = DateTime.Now.Date - t.Date;
+            string rel = age.Days <= 0 ? "오늘" : age.Days == 1 ? "어제"
+                : age.Days < 30 ? $"{age.Days}일 전"
+                : age.Days < 365 ? $"{age.Days / 30}개월 전"
+                : $"{age.Days / 365}년 전";
+            string recent = LastUsedAt is not null && DateTime.Now - t < TimeSpan.FromHours(1) ? " ●" : "";
+            return $"{t:yyyy-MM-dd} ({rel})" + recent;
         }
     }
 
@@ -444,7 +486,13 @@ public partial class MainWindow : Window
 
     private void Grid_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (Grid.SelectedItem is not FolderItem it) { TbDetails.Text = ""; return; }
+        int selected = Grid.SelectedItems.Count;
+        BtnDelete.Content = selected > 0 ? $"선택한 {selected}개 휴지통으로 보내기" : "선택 항목 휴지통으로 보내기";
+        if (Grid.SelectedItem is not FolderItem it)
+        {
+            TbDetails.Text = "행을 선택하면 프로그램·근거·사용 기록이 여기에 표시됩니다.";
+            return;
+        }
         TbDetails.Text =
             $"경로: {it.Path}\n" +
             $"프로그램: {it.BestProgram ?? "(미연결)"} (신뢰도 {it.BestConfidence?.ToString() ?? "-"})\n" +

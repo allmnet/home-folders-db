@@ -28,6 +28,7 @@ public class FolderItem
     public string? InUseBy { get; init; }
     public string? OrphanTier { get; init; }
     public string? OrphanReasons { get; init; }
+    public bool HasDetailUsage { get; init; } // last_seen_at (detail 기록)이 있는가
 
     public string SizeHuman => Human(SizeBytes);
 
@@ -80,13 +81,15 @@ public class FolderItem
         DateTime.TryParse(s, out var t) ? t : null;
 
     // 프로세스가 실제로 사용한 기록만 표시한다. 없으면 수정시각으로 대체하지 않는다.
+    // LastUsedAt 은 COALESCE(last_seen_at, first_seen_at): detail 기록이 없으면 최초 관찰 시각을 쓴다.
     public string LastActivity
     {
         get
         {
             if (Parse(LastUsedAt) is not { } t) return "관찰 기록 없음";
-            string recent = DateTime.Now - t < TimeSpan.FromHours(1) ? " ●" : "";
-            return $"{t:yyyy-MM-dd} ({Relative(t)})" + recent;
+            string recent = HasDetailUsage && DateTime.Now - t < TimeSpan.FromHours(1) ? " ●" : "";
+            string origin = HasDetailUsage ? "" : " (최초 관찰)";
+            return $"{t:yyyy-MM-dd} ({Relative(t)}){origin}" + recent;
         }
     }
 
@@ -419,10 +422,11 @@ public partial class MainWindow : Window
                      WHERE fp.folder_id = f.id ORDER BY fp.confidence DESC LIMIT 1) AS best_program,
                    (SELECT fp.confidence FROM folder_programs fp
                      WHERE fp.folder_id = f.id ORDER BY fp.confidence DESC LIMIT 1) AS best_confidence,
-                   (SELECT max(u.last_seen_at) FROM program_folder_usage u WHERE u.folder_id = f.id) AS last_used_at,
+                   (SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_folder_usage u WHERE u.folder_id = f.id) AS last_used_at,
                    (SELECT min(u.first_seen_at) FROM program_folder_usage u WHERE u.folder_id = f.id) AS first_used_at,
                    (SELECT sum(u.hits) FROM program_folder_usage u WHERE u.folder_id = f.id) AS hits,
-                   fl.orphan_tier, fl.reasons_kr
+                   fl.orphan_tier, fl.reasons_kr,
+                   (SELECT max(u.last_seen_at) FROM program_folder_usage u WHERE u.folder_id = f.id) AS last_detail_at
             FROM folders f
             LEFT JOIN folder_flags fl ON fl.folder_id = f.id
             WHERE f.is_present = 1
@@ -450,6 +454,7 @@ public partial class MainWindow : Window
                 Hits = reader.IsDBNull(14) ? null : reader.GetInt64(14),
                 OrphanTier = reader.IsDBNull(15) ? null : reader.GetString(15),
                 OrphanReasons = reader.IsDBNull(16) ? null : reader.GetString(16),
+                HasDetailUsage = reader.IsDBNull(17) ? false : reader.GetString(17).Length > 0,
             });
         }
         TbStatus.Text = $"폴더 {_all.Count}개 로드됨";
@@ -476,7 +481,8 @@ public partial class MainWindow : Window
         var list = q.ToList();
         _view.Clear();
         foreach (var item in list) _view.Add(item);
-        TbStatus.Text = $"{list.Count}개 표시 / 전체 {_all.Count}개 · 합계 {FolderItem.Human(list.Sum(i => i.SizeBytes))}";
+        int observed = _all.Count(i => i.LastUsedAt is not null);
+        TbStatus.Text = $"{list.Count}개 표시 / 전체 {_all.Count}개 · 합계 {FolderItem.Human(list.Sum(i => i.SizeBytes))} · 관찰된 폴더 {observed}개";
     }
 
     private void Filter_Changed(object sender, RoutedEventArgs e) => ApplyFilters();

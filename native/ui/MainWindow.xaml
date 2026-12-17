@@ -101,14 +101,15 @@
                 </ContextMenu>
             </DataGrid.ContextMenu>
             <DataGrid.Columns>
-                <DataGridTextColumn Header="폴더" Binding="{Binding DisplayName}" Width="230"/>
-                <DataGridTextColumn Header="경로" Binding="{Binding DisplayPath}" Width="*"/>
-                <DataGridTextColumn Header="프로그램" Binding="{Binding BestProgram}" Width="180"/>
-                <DataGridTextColumn Header="크기" Binding="{Binding SizeHuman}" SortMemberPath="SizeBytes" Width="84"/>
-                <DataGridTextColumn Header="마지막 활동" Binding="{Binding LastActivity}" Width="170"/>
-                <DataGridTextColumn Header="판정" Binding="{Binding OrphanTier}" Width="110"/>
-                <DataGridTextColumn Header="권고" Binding="{Binding CleanupAction}" Width="120"/>
-                <DataGridTextColumn Header="사용중" Binding="{Binding InUseLabel}" Width="110"/>
+                <DataGridTextColumn Header="폴더" Binding="{Binding DisplayName}" Width="180"/>
+                <DataGridTextColumn Header="경로" Binding="{Binding DisplayPath}" Width="340"/>
+                <DataGridTextColumn Header="프로그램" Binding="{Binding BestProgram}" Width="160"/>
+                <DataGridTextColumn Header="크기" Binding="{Binding SizeHuman}" SortMemberPath="SizeBytes" Width="80"/>
+                <DataGridTextColumn Header="마지막 사용" Binding="{Binding LastActivity}" Width="150"/>
+                <DataGridTextColumn Header="최종 수정" Binding="{Binding ModifiedText}" Width="150"/>
+                <DataGridTextColumn Header="판정" Binding="{Binding OrphanTier}" Width="100"/>
+                <DataGridTextColumn Header="권고" Binding="{Binding CleanupAction}" Width="110"/>
+                <DataGridTextColumn Header="사용중" Binding="{Binding InUseLabel}" Width="90"/>
             </DataGrid.Columns>
         </DataGrid>
 

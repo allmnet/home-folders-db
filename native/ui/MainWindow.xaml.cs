@@ -67,26 +67,41 @@ public class FolderItem
 
     public string InUseLabel => InUseNow ? "● 사용 중" : "";
 
-    private DateTime? ActivityTime =>
-        DateTime.TryParse(LastUsedAt ?? NewestMtime, out var t) ? t : null;
+    private static string Relative(DateTime t)
+    {
+        var age = DateTime.Now.Date - t.Date;
+        return age.Days <= 0 ? "오늘" : age.Days == 1 ? "어제"
+            : age.Days < 30 ? $"{age.Days}일 전"
+            : age.Days < 365 ? $"{age.Days / 30}개월 전"
+            : $"{age.Days / 365}년 전";
+    }
 
-    // "2026-08-13 (4개월 전)" 형태. 날짜 부분만으로 상대 표기.
+    private static DateTime? Parse(string? s) =>
+        DateTime.TryParse(s, out var t) ? t : null;
+
+    // 프로세스가 실제로 사용한 기록만 표시한다. 없으면 수정시각으로 대체하지 않는다.
     public string LastActivity
     {
         get
         {
-            if (ActivityTime is not { } t) return "-";
-            var age = DateTime.Now.Date - t.Date;
-            string rel = age.Days <= 0 ? "오늘" : age.Days == 1 ? "어제"
-                : age.Days < 30 ? $"{age.Days}일 전"
-                : age.Days < 365 ? $"{age.Days / 30}개월 전"
-                : $"{age.Days / 365}년 전";
-            string recent = LastUsedAt is not null && DateTime.Now - t < TimeSpan.FromHours(1) ? " ●" : "";
-            // 관찰 기록이 없을 때의 값은 실제 사용이 아니라 폴더 안 최신 파일의 수정시각이다
-            string source = LastUsedAt is null ? " ·수정" : "";
-            return $"{t:yyyy-MM-dd} ({rel}){source}" + recent;
+            if (Parse(LastUsedAt) is not { } t) return "관찰 기록 없음";
+            string recent = DateTime.Now - t < TimeSpan.FromHours(1) ? " ●" : "";
+            return $"{t:yyyy-MM-dd} ({Relative(t)})" + recent;
         }
     }
+
+    // 폴더 안 최신 파일의 수정시각 (사용 기록과는 별개)
+    public string ModifiedText
+    {
+        get
+        {
+            if (Parse(NewestMtime) is not { } t) return "-";
+            return $"{t:yyyy-MM-dd} ({Relative(t)})";
+        }
+    }
+
+    // 필터("미사용") 판정용 시각: 관찰 기록이 있으면 그것, 없으면 수정시각
+    public DateTime? FilterTime => Parse(LastUsedAt) ?? Parse(NewestMtime);
 
     public static string Human(long n)
     {
@@ -463,8 +478,8 @@ public partial class MainWindow : Window
         if (CbOrphanOnly.IsChecked == true) q = q.Where(i => i.OrphanTier != null);
         if (CbStale.IsChecked == true && int.TryParse(TbDays.Text, out int days))
         {
-            string cutoff = DateTime.Now.AddDays(-days).ToString("yyyy-MM-dd");
-            q = q.Where(i => string.CompareOrdinal(i.LastActivity, cutoff) < 0);
+            var cutoff = DateTime.Now.Date.AddDays(-days);
+            q = q.Where(i => i.FilterTime is null || i.FilterTime.Value.Date < cutoff);
         }
         if (long.TryParse(TbMinMb.Text, out long minMb))
             q = q.Where(i => i.SizeBytes >= minMb * 1024 * 1024);

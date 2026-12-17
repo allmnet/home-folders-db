@@ -136,7 +136,6 @@ public partial class MainWindow : Window
         InitializeComponent();
         var cfg = AppConfig.Load();
         _dbPath = File.Exists(cfg.DbPath) ? cfg.DbPath : FindDb();
-        TbDbPath.Text = _dbPath;
         // 지난번 필터 상태 복원 (_ready 전이라 이벤트는 무시됨)
         TbDays.Text = cfg.FilterDays.ToString();
         TbMinMb.Text = cfg.FilterMinMb.ToString();
@@ -148,6 +147,46 @@ public partial class MainWindow : Window
         _ready = true;
         LoadData();
         InitTray();
+        EnsureCollectorRunning();
+    }
+
+    // UI가 시작되면 수집기를 자동으로 시작한다.
+    // 서비스가 설치돼 있으면 서비스가 담당하므로 아무것도 하지 않고,
+    // 뮤텍스 덕분에 이미 떠 있는 수집기와 겹칠 일도 없다.
+    private void EnsureCollectorRunning()
+    {
+        try
+        {
+            if (ServiceControl.Exists())
+            {
+                TbStatus.Text += ServiceControl.IsRunning()
+                    ? " · 서비스가 수집 중"
+                    : " · 서비스 설치됨(중지 상태) — 트레이 메뉴에서 시작하세요";
+                UpdateCollectorMenu();
+                return;
+            }
+            if (Process.GetProcessesByName("home-usage").Length > 0)
+            {
+                TbStatus.Text += " · 수집기 실행 중";
+                return;
+            }
+            string exe = AppConfig.FindCollectorExe();
+            if (exe.Length == 0)
+            {
+                TbStatus.Text += " · 수집기를 찾을 수 없음";
+                return;
+            }
+            var started = Process.Start(new ProcessStartInfo(exe, $"--hide --db \"{_dbPath}\"")
+            {
+                UseShellExecute = false,
+            });
+            TbStatus.Text += started != null ? " · 수집기 자동 시작됨" : " · 수집기 시작 실패";
+            UpdateCollectorMenu();
+        }
+        catch (Exception ex)
+        {
+            TbStatus.Text += " · 수집기 자동 시작 실패: " + ex.Message;
+        }
     }
 
     // ------------------------------------------------------------------ 트레이 아이콘 + 메뉴
@@ -155,7 +194,7 @@ public partial class MainWindow : Window
     {
         _tray = new System.Windows.Forms.NotifyIcon
         {
-            Text = "Home Cleanup DB",
+            Text = "Home Cleanup",
             Icon = MakeTrayIcon(),
             Visible = true,
         };
@@ -340,7 +379,7 @@ public partial class MainWindow : Window
         try
         {
             var cfg = AppConfig.Load();
-            cfg.DbPath = TbDbPath.Text.Trim();
+            cfg.DbPath = _dbPath;
             cfg.UsageDetail = CbUsageDetail.IsChecked == true;
             cfg.Excludes.Clear();
             foreach (var item in LbExcludes.Items) cfg.Excludes.Add(item?.ToString() ?? "");
@@ -489,7 +528,8 @@ public partial class MainWindow : Window
 
     private void Refresh_Click(object sender, RoutedEventArgs e)
     {
-        _dbPath = TbDbPath.Text.Trim();
+        var cfg = AppConfig.Load();
+        _dbPath = File.Exists(cfg.DbPath) ? cfg.DbPath : FindDb();
         LoadData();
     }
 

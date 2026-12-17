@@ -1,7 +1,7 @@
 <Window x:Class="HomeCleanupUi.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Home Cleanup DB" Height="780" Width="1220" MinHeight="520" MinWidth="900"
+        Title="Home Cleanup" Height="780" Width="1220" MinHeight="520" MinWidth="900"
         Background="#F4F4F2" FontFamily="Malgun Gothic" FontSize="13">
     <Window.Resources>
         <Style TargetType="DataGrid">
@@ -26,11 +26,9 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- DB 경로 -->
-        <DockPanel Grid.Row="0" Margin="0,0,0,6">
-            <TextBlock Text="DB:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-            <Button DockPanel.Dock="Right" Content="새로고침" Width="90" Margin="6,0,0,0" Click="Refresh_Click"/>
-            <TextBox x:Name="TbDbPath" VerticalContentAlignment="Center"/>
+        <!-- DB 경로는 자동으로 찾으므로 화면에 노출하지 않는다 -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,2">
+            <Button DockPanel.Dock="Right" Content="새로고침" Width="90" Click="Refresh_Click"/>
         </DockPanel>
 
         <!-- 필터 -->

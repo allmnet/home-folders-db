@@ -82,7 +82,9 @@ public class FolderItem
                 : age.Days < 365 ? $"{age.Days / 30}개월 전"
                 : $"{age.Days / 365}년 전";
             string recent = LastUsedAt is not null && DateTime.Now - t < TimeSpan.FromHours(1) ? " ●" : "";
-            return $"{t:yyyy-MM-dd} ({rel})" + recent;
+            // 관찰 기록이 없을 때의 값은 실제 사용이 아니라 폴더 안 최신 파일의 수정시각이다
+            string source = LastUsedAt is null ? " ·수정" : "";
+            return $"{t:yyyy-MM-dd} ({rel}){source}" + recent;
         }
     }
 

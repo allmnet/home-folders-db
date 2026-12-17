@@ -16,6 +16,12 @@
 //                  [--usage-detail] [--runtime 초] [--interval 초] [--verbose]
 
 #include <windows.h>
+#include <evntrace.h>
+#include <tdh.h>
+
+#include <mutex>
+#include <thread>
+#include <unordered_set>
 
 // ------------------------------------------------------------------ Restart Manager 선언
 // 일부 Windows SDK 설치에는 rstrtmgr.h 가 빠져 있어 필요한 부분만 직접 선언한다
@@ -62,6 +68,7 @@ static constexpr DWORD RmRebootReasonNone_ = 0;
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -283,6 +290,7 @@ struct Options {
     std::vector<std::wstring> roots; // --root 반복 지정 (드라이브 단위 등). 비면 root 하나.
     bool usage_detail = false;
     bool hide_console = false;
+    bool use_etw = true;          // Kernel-File ETW 읽기 이벤트 (관리자/서비스에서만 동작)
     std::wstring log_path;
     int runtime_sec = 0;          // 0 = 계속 실행
     int interval_sec = 10;       // 배치 주기
@@ -413,6 +421,33 @@ public:
     }
 
     void set_excludes(std::vector<std::wstring> excludes) { excludes_low_ = std::move(excludes); }
+
+    bool is_excluded_path(const std::wstring &low) const { return is_excluded(low); }
+
+    // ETW 스레드에서 호출: (exe 이름, 파일 경로) 1건을 보류 큐에 넣는다 (폰더 매칭은 flush 시)
+    void add_read(const std::wstring &exe, const std::wstring &file) {
+        std::lock_guard<std::mutex> lk(reads_mutex_);
+        pending_reads_.insert({exe, file});
+    }
+
+    // 보류 중인 읽기 관찰을 폴더에 귀속해 DB에 기록한다 (메인 스레드에서 호출)
+    void flush_reads() {
+        std::set<std::pair<std::wstring, std::wstring>> batch;
+        {
+            std::lock_guard<std::mutex> lk(reads_mutex_);
+            batch.swap(pending_reads_);
+        }
+        if (batch.empty()) return;
+        std::string ts = now_iso();
+        size_t recorded = 0;
+        for (auto &[exe, file] : batch) {
+            const FolderRow *f = match_folder(lower_w(file));
+            if (!f) continue;
+            long long pid = ensure_program(exe, ts);
+            if (pid > 0 && record_usage(pid, f->id, ts)) ++recorded;
+        }
+        if (g_verbose) logf("[read] %zu observed, %zu recorded", batch.size(), recorded);
+    }
 
     void request_scan(const std::string &kind, const std::string &note) {
         sqlite3_stmt *st = nullptr;
@@ -555,10 +590,177 @@ private:
     std::vector<FolderRow> folders_;
     std::wstring self_db_low_;
     std::vector<std::wstring> excludes_low_;
+    std::mutex reads_mutex_;
+    std::set<std::pair<std::wstring, std::wstring>> pending_reads_;
     std::chrono::steady_clock::time_point last_folder_reload_{};
     std::unordered_map<std::string, long long> program_ids_;
     std::unordered_map<long long, CacheEntry> attrib_cache_;
     std::unordered_map<long long, std::chrono::steady_clock::time_point> attrib_fail_;
+};
+
+// ------------------------------------------------------------------ ETW Kernel-File 읽기 추적
+// Microsoft-Windows-Kernel-File 제공자 (GUID 는 logman query providers 로 확인 가능).
+// 키워드: FILENAME(0x10) | READ(0x100). 관리자/서비스(LocalSystem)에서만 세션 시작이 가능하다.
+static UsageCollector *g_etw_collector = nullptr;
+static std::vector<std::wstring> g_etw_roots_low;
+static std::map<std::wstring, wchar_t> g_device_map; // \device\harddiskvolume3 -> 'C'
+static std::mutex g_pid_mutex;
+static std::unordered_map<DWORD, std::wstring> g_pid_cache;
+
+static bool etw_path_in_scope(const std::wstring &file_low) {
+    if (g_etw_collector && g_etw_collector->is_excluded_path(file_low)) return false;
+    for (auto &root : g_etw_roots_low) {
+        if (file_low.size() > root.size() && file_low.compare(0, root.size(), root) == 0 &&
+            (file_low[root.size()] == L'\\' || file_low[root.size()] == L'/'))
+            return true;
+    }
+    return false;
+}
+
+static std::wstring pid_exe_name(DWORD pid) {
+    {
+        std::lock_guard<std::mutex> lk(g_pid_mutex);
+        auto it = g_pid_cache.find(pid);
+        if (it != g_pid_cache.end()) return it->second;
+    }
+    std::wstring exe = exe_of_process(pid);
+    std::wstring name = exe.empty() ? std::format(L"pid-{}", pid) : basename_of(exe);
+    {
+        std::lock_guard<std::mutex> lk(g_pid_mutex);
+        if (g_pid_cache.size() > 4096) g_pid_cache.clear();
+        g_pid_cache[pid] = name;
+    }
+    return name;
+}
+
+static std::wstring dos_from_device(const std::wstring &nt_path) {
+    std::wstring low = lower_w(nt_path);
+    for (auto &[dev, letter] : g_device_map) {
+        if (low.rfind(dev, 0) == 0) {
+            std::wstring rest = nt_path.substr(dev.size());
+            return std::wstring(1, letter) + L":" + rest;
+        }
+    }
+    return nt_path;
+}
+
+static void WINAPI etw_callback(PEVENT_RECORD rec) {
+    try {
+        if (!g_etw_collector || rec->EventHeader.ProcessId <= 4) return;
+        ULONG buf_size = 0;
+        if (TdhGetEventInformation(rec, 0, nullptr, nullptr, &buf_size) != ERROR_SUCCESS || buf_size == 0) return;
+        std::vector<BYTE> buf(buf_size);
+        auto *info = reinterpret_cast<PTRACE_EVENT_INFO>(buf.data());
+        if (TdhGetEventInformation(rec, 0, nullptr, info, &buf_size) != ERROR_SUCCESS) return;
+        std::wstring file;
+        for (ULONG i = 0; i < info->PropertyCount; ++i) {
+            auto &prop = info->EventPropertyInfoArray[i];
+            const wchar_t *pname = reinterpret_cast<const wchar_t *>(buf.data() + prop.NameOffset);
+            if (wcscmp(pname, L"FileName") != 0) continue;
+            wchar_t value_buf[32768];
+            PROPERTY_DATA_DESCRIPTOR desc{};
+            desc.PropertyName = reinterpret_cast<ULONGLONG>(pname);
+            desc.ArrayIndex = 0;
+            ULONG value_size = sizeof(value_buf);
+            if (TdhGetProperty(rec, 0, nullptr, 1, &desc, value_size, reinterpret_cast<PBYTE>(value_buf)) != ERROR_SUCCESS) continue;
+            file = value_buf;
+            break;
+        }
+        if (file.empty()) return;
+        std::wstring dos = dos_from_device(file);
+        std::wstring low = lower_w(dos);
+        if (!etw_path_in_scope(low)) return;
+        g_etw_collector->add_read(pid_exe_name(rec->EventHeader.ProcessId), dos);
+    } catch (...) {
+    }
+}
+
+struct EtwReader {
+    std::wstring session_name;
+    TRACEHANDLE session = 0;
+    TRACEHANDLE trace = 0; // TRACEHANDLE 은 ULONG64 타입이다
+    std::thread thread;
+    bool running = false;
+
+    bool start(const std::wstring &name, UsageCollector *collector) {
+        session_name = name;
+        g_etw_collector = collector;
+
+        // \Device\HarddiskVolumeN -> 드라이브 문자 매핑 (Kernel-File 이벤트는 NT 경로를 준다)
+        g_device_map.clear();
+        for (wchar_t c = L'A'; c <= L'Z'; ++c) {
+            wchar_t drive[3] = {c, L':', L'\0'};
+            wchar_t target[256];
+            DWORD n = QueryDosDeviceW(drive, target, 256);
+            if (n > 0) g_device_map[lower_w(std::wstring(target, n))] = c;
+        }
+
+        // 이전에 죽은 세션이 남아 있으면 정리한다
+        stop_quiet();
+
+        struct Props {
+            EVENT_TRACE_PROPERTIES p;
+            wchar_t name[128];
+        };
+        auto *props = new Props();
+        memset(props, 0, sizeof(*props));
+        props->p.Wnode.BufferSize = sizeof(Props);
+        props->p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        props->p.Wnode.ClientContext = 1;
+        props->p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        props->p.FlushTimer = 1;
+        props->p.BufferSize = 64;
+        props->p.MinimumBuffers = 16;
+        props->p.MaximumBuffers = 64;
+        props->p.LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        wcsncpy_s(props->name, session_name.c_str(), _TRUNCATE);
+
+        ULONG rc = StartTraceW(&session, session_name.c_str(), &props->p);
+        delete props;
+        if (rc != ERROR_SUCCESS) {
+            logf("ETW start failed (%lu) - 관리자/서비스 권한이 필요하며, 변경 이벤트만으로 계속합니다", rc);
+            return false;
+        }
+        static const GUID kernel_file_guid = {0xEDD08927, 0x9CC4, 0x4E65, {0xB9, 0x70, 0xC2, 0x56, 0x0F, 0xB5, 0xC2, 0x89}};
+        constexpr ULONGLONG KEYWORD_READ = 0x100ULL | 0x10ULL; // READ | FILENAME
+        rc = EnableTraceEx2(session, &kernel_file_guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, KEYWORD_READ, 0, 0, nullptr);
+        if (rc != ERROR_SUCCESS) {
+            logf("ETW enable failed (%lu) - 관리자/서비스 권한이 필요하며, 변경 이벤트만으로 계속합니다", rc);
+            stop_quiet();
+            return false;
+        }
+        EVENT_TRACE_LOGFILEW log{};
+        log.LoggerName = session_name.data();
+        log.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        log.EventRecordCallback = &etw_callback;
+        trace = OpenTraceW(&log);
+        if (trace == (TRACEHANDLE)-1) {
+            logf("ETW OpenTrace failed (%lu)\n", GetLastError());
+            stop_quiet();
+            return false;
+        }
+        running = true;
+        thread = std::thread([this] { ProcessTrace(&trace, 1, nullptr, nullptr); });
+        logf("ETW Kernel-File read tracking started (session=%ls)", session_name.c_str());
+        return true;
+    }
+
+    void stop_quiet() {
+        if (session) {
+            ControlTraceW(session, session_name.c_str(), nullptr, EVENT_TRACE_CONTROL_STOP);
+            session = 0;
+        }
+    }
+
+    void stop() {
+        if (!running) return;
+        running = false;
+        stop_quiet();
+        if (thread.joinable()) thread.join();
+        if (trace != 0 && trace != (TRACEHANDLE)-1) CloseTrace(trace);
+        trace = 0;
+        g_etw_collector = nullptr;
+    }
 };
 
 // ------------------------------------------------------------------ 저부하 설정
@@ -590,7 +792,7 @@ static bool start_read(RootWatch &rw) {
     return GetLastError() == ERROR_IO_PENDING;
 }
 
-static int watch_all(UsageCollector &collector, const Options &opt) {
+static int watch_all(UsageCollector &collector, const Options &opt, bool etw_on = false) {
     std::vector<RootWatch> roots;
     for (auto &root : opt.roots) {
         RootWatch rw;
@@ -663,9 +865,11 @@ static int watch_all(UsageCollector &collector, const Options &opt) {
         } else {
             break;
         }
+        if (etw_on) collector.flush_reads();
         if (opt.runtime_sec > 0 && std::chrono::steady_clock::now() - started > std::chrono::seconds(opt.runtime_sec))
             running = false;
     }
+    if (etw_on) collector.flush_reads();
     for (auto &rw : roots) {
         CancelIo(rw.dir);
         WaitForSingleObject(rw.ev, INFINITE);
@@ -778,6 +982,7 @@ static int collector_main(int argc, wchar_t **argv) {
         else if (a == L"--root") opt.roots.push_back(next()); // 반복 가능: 드라이브 단위 등 여러 루트
         else if (a == L"--config") { ++i; }
         else if (a == L"--usage-detail") opt.usage_detail = true;
+        else if (a == L"--no-etw") opt.use_etw = false;
         else if (a == L"--exclude") excludes.push_back(normalize_path_key(next()));
         else if (a == L"--hide") opt.hide_console = true;
         else if (a == L"--log") opt.log_path = expand_env(next());
@@ -826,7 +1031,16 @@ static int collector_main(int argc, wchar_t **argv) {
         logf("cannot initialize tables");
         return 2;
     }
-    int rc = watch_all(collector, opt);
+    EtwReader etw;
+    bool etw_on = false;
+    if (opt.use_etw) {
+        g_etw_roots_low.clear();
+        for (auto &r : opt.roots) g_etw_roots_low.push_back(normalize_path_key(r));
+        std::wstring session = L"home-usage-" + std::to_wstring(GetCurrentProcessId());
+        etw_on = etw.start(session, &collector);
+    }
+    int rc = watch_all(collector, opt, etw_on);
+    etw.stop();
     if (db.close) db.close(db.db);
     logf("stopped (rc=%d)", rc);
     return rc;

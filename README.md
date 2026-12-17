@@ -184,7 +184,7 @@ Python 도구(`scan.py`, `query.py`, `mcp_server.py`)와 같은 DB·같은 결�
 
 | 경로 | 스택 | 역할 |
 |---|---|---|
-| `native/core` | C++ (Win32, 의존성 없음) | 상주 수집기 `home-usage.exe`: ReadDirectoryChangesW 이벤트 구동, Restart Manager 귀속, IDLE 우선순위+EcoQoS, winsqlite3.dll 사용 |
+| `native/core` | C++ (Win32, 의존성 없음) | 상주 수집기 `home-usage.exe`: ReadDirectoryChangesW 이벤트 구동, Restart Manager 귀속, **ETW Kernel-File 읽기 추적**(관리자/서비스에서만, `--no-etw` 로 끔), IDLE 우선순위+EcoQoS, winsqlite3.dll 사용 |
 | `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세, 휴지통 보내기, 설정 패널(예외 경로·자동 시작) |
 
 빌드:

@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(home-usage src/main.cpp)
 target_compile_options(home-usage PRIVATE /W4 /utf-8)
-target_link_libraries(home-usage PRIVATE rstrtmgr)
+target_link_libraries(home-usage PRIVATE rstrtmgr tdh)
 
 # wmain 진입점 사용
 if(MSVC)

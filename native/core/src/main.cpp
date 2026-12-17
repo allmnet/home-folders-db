@@ -931,11 +931,9 @@ int wmain(int argc, wchar_t **argv) {
             SERVICE_TABLE_ENTRYW table[] = {{g_service_name.data(), svc_main}, {nullptr, nullptr}};
             if (!StartServiceCtrlDispatcherW(table)) {
                 DWORD err = GetLastError();
-                if (err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
-                    // 콘솔에서 실행된 경우: 테스트 편의를 위해 일반 모드로 계속
-                    logf("--service: started outside the service manager (1063), running in console mode");
-                    return collector_main(argc, argv);
-                }
+                // 서비스 전용 구조: SCM 밖에서는 서비스 모드로 동작하지 않는다.
+                // 콘솔 디버깅이 필요하면 --service 없이 일반 실행할 것.
+                logf("--service: StartServiceCtrlDispatcher failed (%lu) - 서비스로만 실행하세요", err);
                 return (int)err;
             }
             return 0;

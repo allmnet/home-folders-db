@@ -129,7 +129,7 @@ public static class Cli
     {
         if (args.Length == 0) return false;
         string cmd = args[0].ToLowerInvariant();
-        if (cmd is not ("--print-config" or "--set-autostart" or "--add-exclude" or "--remove-exclude"
+        if (cmd is not ("--print-config" or "--set-service" or "--add-exclude" or "--remove-exclude"
                        or "--set-usage-detail" or "--set-db" or "--mcp" or "--service-status"))
             return false;
         if (!AttachConsole(unchecked((uint)-1))) AllocConsole();
@@ -156,12 +156,14 @@ public static class Cli
             case "--service-status":
                 Console.WriteLine($"service_installed={(ServiceControl.Exists() ? "yes" : "no")}");
                 break;
-            case "--set-autostart":
+            case "--set-service":
             {
                 bool on = args[1] is "on" or "1" or "true";
                 string exe = AppConfig.FindCollectorExe();
-                AppConfig.SetAutostart(on, exe, cfg.DbPath);
-                Console.WriteLine($"autostart={(on ? "on" : "off")} exe={exe}");
+                // 서비스 하나로 통일: 로그온 자동시작은 정리한다
+                AppConfig.SetAutostart(false, exe, cfg.DbPath);
+                ServiceControl.SetInstalled(on, exe, cfg.DbPath);
+                Console.WriteLine($"service={(on ? "on" : "off")} exe={exe} (UAC 승인 필요)");
                 break;
             }
             case "--add-exclude":

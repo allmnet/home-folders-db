@@ -70,12 +70,11 @@
                 </DockPanel>
                 <ListBox x:Name="LbExcludes" Height="84" FontFamily="Consolas"/>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                    <CheckBox x:Name="CbAutostart" Content="로그온 시 자동 시작 (home-usage)" Margin="0,0,18,0" VerticalAlignment="Center"/>
-                    <CheckBox x:Name="CbUsageDetail" Content="마지막 사용 시각/HIT 기록 (--usage-detail)" VerticalAlignment="Center"/>
+                    <CheckBox x:Name="CbUsageDetail" Content="마지막 사용 시각/HIT 기록 (--usage-detail)" Margin="0,0,18,0" VerticalAlignment="Center"/>
+                    <CheckBox x:Name="CbMcp" Content="MCP 활성화 (OpenCode에서 바로 사용)" VerticalAlignment="Center"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                    <CheckBox x:Name="CbService" Content="부팅 시 서비스로 실행 (관리자 승인 필요)" Margin="0,0,18,0" VerticalAlignment="Center"/>
-                    <CheckBox x:Name="CbMcp" Content="MCP 활성화 (OpenCode에서 바로 사용)" VerticalAlignment="Center"/>
+                    <CheckBox x:Name="CbService" Content="서비스로 실행 (부팅 시 자동 시작, 관리자 승인 필요) — 수집기 실행 방식은 이것 하나로 통일" VerticalAlignment="Center"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <TextBlock Text="수집기 exe:" VerticalAlignment="Center"/>

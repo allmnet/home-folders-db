@@ -209,18 +209,23 @@ exclude=C:\Windows\Temp
   `home-cleanup-ui.exe --set-autostart on` 으로 `HKCU\...\Run` 에 등록한다.
 - 수집기는 이벤트 버퍼가 넘치면 `scan_requests` 테이블에 재스캔 요청을 남긴다.
 
-### 실행 형태 세 가지 (하나만 선택)
+### 실행 형태: Windows 서비스 하나로 통일
 
-| 방식 | 시작 시점 | 권한 | 명령/설정 |
-|---|---|---|---|
-| 로그온 자동시작 | 로그인 후 | 관리자 불필요 | `HKCU\...\Run` (UI 설정 패널 또는 `--set-autostart on`) |
-| **Windows 서비스** | 부팅 시 | 설치 시 관리자 1회 | `install_service.ps1 -Database <db>` / `uninstall_service.ps1` |
-| 수동 | 필요할 때 | 불필요 | `home-usage.exe --db <db>` |
+수집기의 지속 실행은 **서비스만** 쓴다 (로그온 자동시작은 더 이상 제공하지 않으며,
+GUI 저장 시 기존 Run 항목은 정리된다).
 
-서비스 모드(`--service`)는 `StartServiceCtrlDispatcher`로 SCM에 붙고, 서비스로는
-LocalSystem 계정에서 돌기 때문에 `--root`(사용자 홈), `--db`, `--log` 절대경로를
-반드시 넘긴다(설치 스크립트가 처리). 서비스와 로그온 자동시작을 **동시에 켜면
-수집기가 두 개** 뜨므로 하나는 끌 것.
+```powershell
+# UI 설정 패널의 "서비스로 실행" 체크 (UAC 승인) 또는 스크립트 직접 실행
+cd native\core
+.\install_service.ps1 -Database "C:\path\to\data\home_folders.db"
+.\uninstall_service.ps1
+```
+
+서비스 모드(`--service`)는 SCM 밖에서 동작하지 않으며(1063 오류로 종료),
+LocalSystem 계정으로 돌기 때문에 `--root`(사용자 홈), `--db`, `--log` 절대경로를
+반드시 넘긴다(설치 스크립트가 처리). ETW 읽기 추적도 서비스 권한(LocalSystem)에서만
+동작한다. 콘솔에서 `--service` 없이 직접 실행하는 것은 **디버깅용**이며,
+뮤텍스(`Global\home-usage-collector`) 때문에 서비스와 동시에 두 개는 뜨지 않는다.
 
 `home-db mcp`(MCP 서버)는 서비스가 아니라 AI 클라이언트가 세션마다 stdio로
 실행하는 프로세스다.

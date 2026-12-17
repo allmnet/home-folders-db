@@ -200,6 +200,36 @@ public static class McpConfig
 /// <summary>home-usage Windows 서비스 설치/제거 (관리자 권한은 UAC 로 요청).</summary>
 public static class ServiceControl
 {
+    public static bool IsRunning()
+    {
+        try
+        {
+            var p = Process.Start(new ProcessStartInfo("sc.exe", "query home-usage")
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+            });
+            if (p is null) return false;
+            string output = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(10000);
+            return output.Contains("RUNNING");
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>서비스 시작/중지 (관리자 권한 필요 → UAC)</summary>
+    public static void StartStop(bool start)
+    {
+        string verb = start ? "Start-Service home-usage" : "Stop-Service home-usage -Force";
+        Process.Start(new ProcessStartInfo("powershell.exe", $"-NoProfile -Command {verb}")
+        {
+            UseShellExecute = true, Verb = "runas",
+        });
+    }
+
     public static bool Exists()
     {
         try

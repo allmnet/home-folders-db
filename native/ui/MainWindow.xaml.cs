@@ -124,7 +124,6 @@ public partial class MainWindow : Window
     private bool _ready; // XAML 초기화 중 이벤트가 먼저 오는 것을 막는다
     private System.Windows.Forms.NotifyIcon? _tray;
     private System.Windows.Forms.ToolStripMenuItem? _collectorItem;
-    private System.Windows.Forms.ToolStripMenuItem? _autostartItem;
     private bool _reallyExit;
     private bool _svcInitial;
     private bool _mcpInitial;
@@ -161,16 +160,12 @@ public partial class MainWindow : Window
         var open = new System.Windows.Forms.ToolStripMenuItem("후보 목록 열기", null, (_, _) => ShowMain());
         var deleted = new System.Windows.Forms.ToolStripMenuItem("삭제 목록", null, (_, _) => OpenDeletedWindow());
         _collectorItem = new System.Windows.Forms.ToolStripMenuItem("수집기 시작", null, (_, _) => ToggleCollector());
-        _autostartItem = new System.Windows.Forms.ToolStripMenuItem("자동 시작", null, (_, _) => ToggleAutostart())
-        {
-            Checked = AppConfig.IsAutostartEnabled,
-        };
         var exit = new System.Windows.Forms.ToolStripMenuItem("종료", null, (_, _) => ExitApp());
         menu.Items.AddRange(new System.Windows.Forms.ToolStripItem[]
         {
             open, deleted,
             new System.Windows.Forms.ToolStripSeparator(),
-            _collectorItem, _autostartItem,
+            _collectorItem,
             new System.Windows.Forms.ToolStripSeparator(),
             exit,
         });
@@ -208,37 +203,38 @@ public partial class MainWindow : Window
 
     private void UpdateCollectorMenu()
     {
-        bool running = Process.GetProcessesByName("home-usage").Length > 0;
-        if (_collectorItem != null) _collectorItem.Text = running ? "수집기 중지" : "수집기 시작";
-        if (_autostartItem != null) _autostartItem.Checked = AppConfig.IsAutostartEnabled;
+        if (_collectorItem == null) return;
+        if (ServiceControl.Exists())
+            _collectorItem.Text = ServiceControl.IsRunning() ? "서비스 중지" : "서비스 시작";
+        else
+            _collectorItem.Text = Process.GetProcessesByName("home-usage").Length > 0 ? "수집기 중지" : "수집기 시작";
     }
 
     private void ToggleCollector()
     {
         try
         {
-            var procs = Process.GetProcessesByName("home-usage");
-            if (procs.Length > 0)
+            if (ServiceControl.Exists())
             {
-                foreach (var p in procs) p.Kill();
+                // 서비스 모드 하나로 통일: 시작/중지도 서비스를 통해서만 한다
+                ServiceControl.StartStop(!ServiceControl.IsRunning());
             }
             else
             {
-                string exe = AppConfig.FindCollectorExe();
-                if (exe.Length == 0) { TbStatus.Text = "수집기 exe를 찾을 수 없습니다"; return; }
-                Process.Start(new ProcessStartInfo(exe, $"--hide --db \"{_dbPath}\"") { UseShellExecute = false });
+                var procs = Process.GetProcessesByName("home-usage");
+                if (procs.Length > 0)
+                {
+                    foreach (var p in procs) p.Kill();
+                }
+                else
+                {
+                    string exe = AppConfig.FindCollectorExe();
+                    if (exe.Length == 0) { TbStatus.Text = "수집기 exe를 찾을 수 없습니다"; return; }
+                    Process.Start(new ProcessStartInfo(exe, $"--hide --db \"{_dbPath}\"") { UseShellExecute = false });
+                }
             }
         }
         catch (Exception ex) { TbStatus.Text = "수집기 전환 실패: " + ex.Message; }
-        UpdateCollectorMenu();
-    }
-
-    private void ToggleAutostart()
-    {
-        string exe = AppConfig.FindCollectorExe();
-        bool on = !AppConfig.IsAutostartEnabled;
-        if (on && exe.Length == 0) { TbStatus.Text = "수집기 exe를 찾을 수 없습니다"; return; }
-        AppConfig.SetAutostart(on, exe, _dbPath);
         UpdateCollectorMenu();
     }
 
@@ -307,7 +303,6 @@ public partial class MainWindow : Window
         var cfg = AppConfig.Load();
         LbExcludes.Items.Clear();
         foreach (var ex in cfg.Excludes) LbExcludes.Items.Add(ex);
-        CbAutostart.IsChecked = AppConfig.IsAutostartEnabled;
         CbUsageDetail.IsChecked = cfg.UsageDetail;
         CbService.IsChecked = _svcInitial = ServiceControl.Exists();
         CbMcp.IsChecked = _mcpInitial = McpConfig.IsEnabled();
@@ -348,13 +343,9 @@ public partial class MainWindow : Window
             foreach (var item in LbExcludes.Items) cfg.Excludes.Add(item?.ToString() ?? "");
             cfg.Save();
             string exe = TbCollectorExe.Text.Trim();
-            if (CbAutostart.IsChecked == true && exe.Length == 0)
-            {
-                TbSettingsStatus.Text = "자동 시작에는 수집기 exe 경로가 필요합니다";
-                return;
-            }
-            AppConfig.SetAutostart(CbAutostart.IsChecked == true, exe, cfg.DbPath);
-            string status = $"저장됨 · 자동시작 {(CbAutostart.IsChecked == true ? "ON" : "OFF")} · 예외 {cfg.Excludes.Count}개";
+            // 실행 방식 통일: 로그온 자동시작(HKCU Run)은 더 이상 쓰지 않고 정리만 한다
+            AppConfig.SetAutostart(false, exe, cfg.DbPath);
+            string status = $"저장됨 · 예외 {cfg.Excludes.Count}개";
 
             // MCP 활성화 토글: 켜면 OpenCode 설정에 등록되어 바로 사용 가능
             if (CbMcp.IsChecked != _mcpInitial)
@@ -372,12 +363,7 @@ public partial class MainWindow : Window
                     status += " · 서비스 변경 요청됨 (UAC 승인 후 적용)";
                     _svcInitial = CbService.IsChecked == true;
                     if (CbService.IsChecked == true)
-                    {
-                        // 서비스와 로그온 자동시작을 동시에 켜지 않는다 (중복 실행 방지, 뮤텍스와 이중 안전장치)
-                        AppConfig.SetAutostart(false, exe, cfg.DbPath);
-                        CbAutostart.IsChecked = false;
-                        status += " · 로그온 자동시작은 해제됨";
-                    }
+                        status += " · 로그온 자동시작은 해제됨 (서비스만 사용)";
                 }
             }
             TbSettingsStatus.Text = status;

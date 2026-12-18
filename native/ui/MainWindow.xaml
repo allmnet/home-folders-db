@@ -75,6 +75,9 @@
                     <CheckBox x:Name="CbService" Content="서비스로 실행 (부팅 시 자동 시작, 관리자 승인 필요) — 수집기 실행 방식은 이것 하나로 통일" VerticalAlignment="Center"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <CheckBox x:Name="CbTrayAutostart" Content="로그온 시 트레이 아이콘 자동 실행 (--tray) — 부팅 후 트레이에 상주" VerticalAlignment="Center"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <TextBlock Text="서비스 상태:" VerticalAlignment="Center"/>
                     <TextBlock x:Name="TbServiceState" FontWeight="SemiBold" Margin="6,0,14,0" VerticalAlignment="Center"/>
                     <Button x:Name="BtnSvcStart" Content="서비스 시작" Width="96" Click="SvcStart_Click"/>

@@ -185,7 +185,7 @@ Python 도구(`scan.py`, `query.py`, `mcp_server.py`)와 같은 DB·같은 결�
 | 경로 | 스택 | 역할 |
 |---|---|---|
 | `native/core` | C++ (Win32, 의존성 없음) | 상주 수집기 `home-usage.exe`: ReadDirectoryChangesW 이벤트 구동, Restart Manager 귀속, **ETW Kernel-File 읽기 추적**(관리자/서비스에서만, `--no-etw` 로 끔), IDLE 우선순위+EcoQoS, winsqlite3.dll 사용 |
-| `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세, 휴지통 보내기, 설정 패널(예외 경로·자동 시작) |
+| `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세, 휴지통 보내기, 트레이 아이콘(`--tray`), 설정 패널(예외 경로·서비스·트레이 자동 실행)·UI 자동 시작 설정 |
 
 빌드:
 
@@ -205,14 +205,17 @@ exclude=C:\Windows\Temp
 ```
 
 - `exclude=` 는 반복 가능. 하나도 없으면 `%TEMP%`, `%TMP%`, `C:\Windows\Temp` 가 기본 제외된다.
-- 자동 시작은 UI 설정 패널 또는
-  `home-cleanup-ui.exe --set-autostart on` 으로 `HKCU\...\Run` 에 등록한다.
+- 트레이 UI 자동 시작은 UI 설정 패널의 "로그온 시 트레이 아이콘 자동 실행" 또는
+  `home-cleanup-ui.exe --set-ui-autostart on` 으로 `HKCU\...\Run\HomeCleanupUi` 에
+  `"home-cleanup-ui.exe" --tray` 를 등록한다(끄기는 `off`).
 - 수집기는 이벤트 버퍼가 넘치면 `scan_requests` 테이블에 재스캔 요청을 남긴다.
 
-### 실행 형태: Windows 서비스 하나로 통일
+### 실행 형태: 수집기는 서비스, 트레이는 UI 자동 시작
 
-수집기의 지속 실행은 **서비스만** 쓴다 (로그온 자동시작은 더 이상 제공하지 않으며,
-GUI 저장 시 기존 Run 항목은 정리된다).
+수집기의 지속 실행은 **Windows 서비스(`home-usage`)만** 쓴다. 부팅 시 서비스가 자동 시작되며,
+레거시 수집기 로그온 자동시작(`HKCU\...\Run\home-usage`)은 정리만 한다.
+트레이 아이콘은 서비스가 아니라 UI(`home-cleanup-ui.exe --tray`)가 담당하므로,
+"서비스로 실행"을 켜면 UI 트레이 자동 실행도 함께 등록된다.
 
 ```powershell
 # UI 설정 패널의 "서비스로 실행" 체크 (UAC 승인) 또는 스크립트 직접 실행
@@ -220,6 +223,12 @@ cd native\core
 .\install_service.ps1 -Database "C:\path\to\data\home_folders.db"
 .\uninstall_service.ps1
 ```
+
+UI는 단일 인스턴스로 동작한다. 트레이에 이미 상주 중일 때 다시 실행하면
+새 인스턴스를 만들지 않고 기존 인스턴스의 창을 연다.
+Windows 11은 새 트레이 아이콘을 기본적으로 `^`(숨겨진 아이콘) 안에 둘 수 있으므로,
+항상 보이게 하려면 작업 표시줄의 `^` 를 열어 아이콘을 바깥으로 끌어내거나
+설정 > 개인 설정 > 작업 표시줄 > 기타 시스템 트레이 아이콘에서 켠다.
 
 서비스 모드(`--service`)는 SCM 밖에서 동작하지 않으며(1063 오류로 종료),
 LocalSystem 계정으로 돌기 때문에 `--root`(사용자 홈), `--db`, `--log` 절대경로를

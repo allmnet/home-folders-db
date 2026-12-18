@@ -331,7 +331,7 @@ public partial class MainWindow : Window
         UpdateCollectorMenu();
     }
 
-    private void ShowMain()
+    public void ShowMain()
     {
         Show();
         WindowState = WindowState.Normal;
@@ -398,6 +398,7 @@ public partial class MainWindow : Window
         foreach (var ex in cfg.Excludes) LbExcludes.Items.Add(ex);
         CbUsageDetail.IsChecked = cfg.UsageDetail;
         CbService.IsChecked = _svcInitial = ServiceControl.Exists();
+        CbTrayAutostart.IsChecked = AppConfig.IsUiAutostartEnabled;
         RefreshServiceUi();
         CbMcp.IsChecked = _mcpInitial = McpConfig.IsEnabled();
         string exe = AppConfig.FindCollectorExe();
@@ -437,9 +438,18 @@ public partial class MainWindow : Window
             foreach (var item in LbExcludes.Items) cfg.Excludes.Add(item?.ToString() ?? "");
             cfg.Save();
             string exe = TbCollectorExe.Text.Trim();
-            // 실행 방식 통일: 로그온 자동시작(HKCU Run)은 더 이상 쓰지 않고 정리만 한다
-            AppConfig.SetAutostart(false, exe, cfg.DbPath);
-            string status = $"저장됨 · 예외 {cfg.Excludes.Count}개";
+            // 실행 방식 통일: 레거시 수집기 로그온 자동시작(HKCU Run\home-usage)은 정리만 한다
+            AppConfig.ClearLegacyAutostart();
+            bool trayOn = CbTrayAutostart.IsChecked == true;
+            bool turnedOn = false;
+            // 서비스를 새로 켜면 트레이 UI도 로그온 시 자동 실행되게 함께 등록한다
+            if (CbService.IsChecked == true && CbService.IsChecked != _svcInitial)
+            {
+                if (!trayOn) { trayOn = true; turnedOn = true; CbTrayAutostart.IsChecked = true; }
+            }
+            AppConfig.SetUiAutostart(trayOn);
+            string status = $"저장됨 · 예외 {cfg.Excludes.Count}개 · 트레이 자동 실행 {(trayOn ? "ON" : "OFF")}";
+            if (turnedOn) status += " (서비스 켜짐으로 자동 등록)";
 
             // MCP 활성화 토글: 켜면 OpenCode 설정에 등록되어 바로 사용 가능
             if (CbMcp.IsChecked != _mcpInitial)
@@ -457,7 +467,7 @@ public partial class MainWindow : Window
                     status += " · 서비스 변경 요청됨 (UAC 승인 후 적용)";
                     _svcInitial = CbService.IsChecked == true;
                     if (CbService.IsChecked == true)
-                        status += " · 로그온 자동시작은 해제됨 (서비스만 사용)";
+                        status += " · 트레이 자동 실행도 함께 등록됨";
                 }
             }
             TbSettingsStatus.Text = status;

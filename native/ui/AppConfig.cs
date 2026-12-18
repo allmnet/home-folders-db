@@ -11,7 +11,8 @@ namespace HomeCleanupUi;
 public class AppConfig
 {
     public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    public const string RunValue = "home-usage";
+    public const string RunValue = "home-usage";       // (레거시) 수집기 로그온 자동시작 — 더 이상 쓰지 않고 정리만 한다
+    public const string UiRunValue = "HomeCleanupUi";  // UI 트레이 자동 실행 (--tray)
 
     public string DbPath { get; set; } = "";
     public string Root { get; set; } = "";
@@ -84,24 +85,38 @@ public class AppConfig
     }
 
     // ---------------------------------------------------------------- 자동 시작 (HKCU Run)
-    public static string? GetAutostartCommand() =>
-        Registry.CurrentUser.OpenSubKey(RunKey)?.GetValue(RunValue) as string;
+    // 수집기 로그온 자동시작(레거시)은 정리만 한다.
+    public static void ClearLegacyAutostart()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+        key?.DeleteValue(RunValue, throwOnMissingValue: false);
+    }
 
-    public static bool IsAutostartEnabled => !string.IsNullOrEmpty(GetAutostartCommand());
+    // UI 트레이 자동 실행: "home-cleanup-ui.exe" --tray
+    public static string UiExePath
+    {
+        get
+        {
+            string? p = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(p) &&
+                !Path.GetFileNameWithoutExtension(p).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+                return p;
+            return Path.Combine(AppContext.BaseDirectory, "home-cleanup-ui.exe");
+        }
+    }
 
-    public static void SetAutostart(bool on, string collectorExe, string? dbPath)
+    public static string? GetUiAutostartCommand() =>
+        Registry.CurrentUser.OpenSubKey(RunKey)?.GetValue(UiRunValue) as string;
+
+    public static bool IsUiAutostartEnabled => !string.IsNullOrEmpty(GetUiAutostartCommand());
+
+    public static void SetUiAutostart(bool on)
     {
         using var key = Registry.CurrentUser.CreateSubKey(RunKey, writable: true);
         if (on)
-        {
-            string cmd = $"\"{collectorExe}\" --hide";
-            if (!string.IsNullOrWhiteSpace(dbPath)) cmd += $" --db \"{dbPath}\"";
-            key.SetValue(RunValue, cmd);
-        }
+            key.SetValue(UiRunValue, $"\"{UiExePath}\" --tray");
         else
-        {
-            key.DeleteValue(RunValue, throwOnMissingValue: false);
-        }
+            key.DeleteValue(UiRunValue, throwOnMissingValue: false);
     }
 
     public static string FindCollectorExe()
@@ -129,7 +144,7 @@ public static class Cli
     {
         if (args.Length == 0) return false;
         string cmd = args[0].ToLowerInvariant();
-        if (cmd is not ("--print-config" or "--set-service" or "--add-exclude" or "--remove-exclude"
+        if (cmd is not ("--print-config" or "--set-ui-autostart" or "--set-service" or "--add-exclude" or "--remove-exclude"
                        or "--set-usage-detail" or "--set-db" or "--mcp" or "--service-status"))
             return false;
         if (!AttachConsole(unchecked((uint)-1))) AllocConsole();
@@ -143,7 +158,9 @@ public static class Cli
                 Console.WriteLine($"db={cfg.DbPath}");
                 Console.WriteLine($"usage_detail={(cfg.UsageDetail ? 1 : 0)}");
                 foreach (var e in cfg.Excludes) Console.WriteLine($"exclude={e}");
-                Console.WriteLine($"autostart={AppConfig.GetAutostartCommand() ?? "(off)"}");
+                Console.WriteLine($"ui_autostart={AppConfig.GetUiAutostartCommand() ?? "(off)"}");
+                Console.WriteLine($"legacy_collector_autostart={(Registry.CurrentUser.OpenSubKey(AppConfig.RunKey)?.GetValue(AppConfig.RunValue) as string) ?? "(none)"}");
+                Console.WriteLine($"ui_exe={AppConfig.UiExePath}");
                 Console.WriteLine($"mcp_home_db={(McpConfig.IsEnabled() ? "on" : "off")}");
                 Console.WriteLine($"service_installed={(ServiceControl.Exists() ? "yes" : "no")}");
                 break;
@@ -156,12 +173,21 @@ public static class Cli
             case "--service-status":
                 Console.WriteLine($"service_installed={(ServiceControl.Exists() ? "yes" : "no")}");
                 break;
+            case "--set-ui-autostart":
+            {
+                bool on = args[1] is "on" or "1" or "true";
+                AppConfig.SetUiAutostart(on);
+                Console.WriteLine($"ui_autostart={AppConfig.GetUiAutostartCommand() ?? "(off)"}");
+                break;
+            }
             case "--set-service":
             {
                 bool on = args[1] is "on" or "1" or "true";
                 string exe = AppConfig.FindCollectorExe();
-                // 서비스 하나로 통일: 로그온 자동시작은 정리한다
-                AppConfig.SetAutostart(false, exe, cfg.DbPath);
+                // 서비스 하나로 통일: 레거시 수집기 로그온 자동시작은 정리한다
+                AppConfig.ClearLegacyAutostart();
+                // 서비스를 켤 때는 트레이 UI도 로그온 시 자동 실행되게 한다 (트레이 아이콘 표시)
+                if (on) AppConfig.SetUiAutostart(true);
                 ServiceControl.SetInstalled(on, exe, cfg.DbPath);
                 Console.WriteLine($"service={(on ? "on" : "off")} exe={exe} (UAC 승인 필요)");
                 break;

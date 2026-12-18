@@ -80,15 +80,27 @@ ETW 또는 Sysmon을 쓰고 소비·집계만 우리 코드로 한다. 다만 �
 ## 읽기 추적 (구현됨): ETW Kernel-File
 
 읽기는 `ReadDirectoryChangesW`로 잡히지 않으므로 OS 내장 ETW 제공자
-`Microsoft-Windows-Kernel-File` (`{EDD08927-9CC4-4E65-B970-C2560FB5C289}`,
-키워드 `READ|FILENAME`)를 실시간 세션으로 소비한다. 드라이버 설치는 없다.
+`Microsoft-Windows-Kernel-File` (`{EDD08927-9CC4-4E65-B970-C2560FB5C289}`)를
+실시간 세션으로 소비한다. 드라이버 설치는 없다.
 
+- **시스템 로거 세션 필수**: 커널 프로바이더는 `EVENT_TRACE_SYSTEM_LOGGER_MODE` +
+  고유 `Wnode.Guid` 를 가진 세션에서만 이벤트를 준다. 일반 real-time 세션은
+  `EnableTraceEx2` 가 성공해도 이벤트가 0건이다. 세션 이름은 `home-usage-<pid>`,
+  시작 시 이전 실행이 남긴 `home-usage-*` 세션을 정리한다(시스템 로거 다중화 한도 8개).
+- **키워드는 `CREATE(0x80)|READ(0x100)`**: `FILEIO(0x20)` 까지 켜면 초당 수만 건의
+  정리/정보조회 이벤트가 밀려 대부분 유실된다. Read(15) 이벤트에는 파일명이 없고
+  `FileObject` 만 있으므로, Create(12) 이벤트의 `FileObject→FileName` 을 64K LRU 캐시에
+  기억했다가 Read 에서 경로를 되찾는다. `TdhGetEventInformation` 첫 호출은
+  `ERROR_INSUFFICIENT_BUFFER` 를 반환하므로 함께 허용해야 한다.
 - 관리자 권한(또는 LocalSystem 서비스)으로만 세션 시작이 가능하고, 실패하면
   로그를 남기고 변경 이벤트만으로 계속 동작한다 (`--no-etw` 로 끌 수 있다).
 - 이벤트의 `FileName` 은 NT 디바이스 경로(`\Device\HarddiskVolumeN\...`)이므로
   `QueryDosDevice` 매핑으로 DOS 경로로 변환한 뒤 루트 접두 필터를 적용한다.
+  (`QueryDosDeviceW` 반환 길이는 NUL 을 포함하므로 `wcslen` 으로 잘라야 한다.)
 - 콜백 스레드는 (프로세스명, 파일) 쌍을 큐에 넣기만 하고, 실제 폴더 귀속과
   기록은 메인 루프의 배치 flush 에서 한다 (쌍당 한 행 UPSERT 유지).
+- 이벤트 처리 시점에 이미 종료된 프로세스는 이름 조회가 실패해 `pid-<번호>` 로
+  기록된다(가짜 프로그램명을 만들지 않기 위한 의도적 폴백).
 
 | 방식 | 관리자 | 드라이버 | 구현 난이도 | 유휴 비용 | 정확도 |
 |---|---|---|---|---|---|

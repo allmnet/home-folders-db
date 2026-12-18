@@ -19,6 +19,7 @@
 #include <evntrace.h>
 #include <tdh.h>
 
+#include <deque>
 #include <mutex>
 #include <share.h>
 #include <thread>
@@ -96,6 +97,7 @@ static sqlite_destructor SQLITE_TRANSIENT_ = reinterpret_cast<sqlite_destructor>
 static void log_line(const std::string &s) { std::fprintf(stderr, "%s\n", s.c_str()); }
 
 static FILE *g_log_file = nullptr;
+static std::mutex g_log_mutex;
 
 // 로그 파일 (1MB 넘으면 .1 로 회전 후 새로 시작)
 static void open_log_file(const std::wstring &path) {
@@ -113,6 +115,7 @@ static void open_log_file(const std::wstring &path) {
 }
 
 static void logf(const char *fmt, ...) {
+    std::lock_guard<std::mutex> lk(g_log_mutex); // ETW 소비 스레드와 메인 스레드가 같이 쓴다
     va_list ap;
     va_start(ap, fmt);
     std::vfprintf(stderr, fmt, ap);
@@ -610,9 +613,17 @@ static std::vector<std::wstring> g_etw_roots_low;
 static std::map<std::wstring, wchar_t> g_device_map; // \device\harddiskvolume3 -> 'C'
 static std::mutex g_pid_mutex;
 static std::unordered_map<DWORD, std::wstring> g_pid_cache;
-static volatile LONG64 g_etw_seen = 0;    // 콜백에 도착한 Kernel-File 이벤트 수
+static volatile LONG64 g_etw_callbacks = 0; // pid 가드 이전 콜백 진입 수
+static volatile LONG64 g_etw_buffers = 0;   // 소비자에게 전달된 버퍼 수 (BufferCallback)
+static volatile LONG64 g_etw_seen = 0;    // 콜백에 도착한 Kernel-File 이벤트 수(pid>4)
+static ULONG WINAPI etw_buffer_callback(PEVENT_TRACE_LOGFILEW) {
+    InterlockedIncrement64(&g_etw_buffers);
+    return 1; // 계속 소비
+}
 static volatile LONG64 g_etw_scope = 0;   // 그중 감시 루트/예외 통과분
 static volatile LONG64 g_etw_samples = 0; // 샘플 로그 출력 횟수
+static volatile LONG64 g_etw_creates_scope = 0;
+static volatile LONG64 g_etw_read_hit = 0, g_etw_read_miss = 0;
 
 static bool etw_path_in_scope(const std::wstring &file_low) {
     if (g_etw_collector && g_etw_collector->is_excluded_path(file_low)) return false;
@@ -651,39 +662,121 @@ static std::wstring dos_from_device(const std::wstring &nt_path) {
     return nt_path;
 }
 
+// Create(12) 이벤트에서 FileObject -> 파일 경로를 배운다.
+// Read(15) 이벤트에는 FileName 이 없고 FileObject 만 있으므로 이 맵으로 경로를 되찾는다.
+// 소비자 스레드(etw_callback) 한 곳에서만 접근한다.
+static std::unordered_map<unsigned long long, std::wstring> g_fo_names;
+static std::deque<unsigned long long> g_fo_order;
+static void fo_store(unsigned long long key, const std::wstring &path) {
+    if (g_fo_names.find(key) == g_fo_names.end()) g_fo_order.push_back(key);
+    g_fo_names[key] = path;
+    constexpr size_t kMax = 65536;
+    while (g_fo_order.size() > kMax) {
+        unsigned long long old = g_fo_order.front();
+        g_fo_order.pop_front();
+        g_fo_names.erase(old);
+    }
+}
+
 static void WINAPI etw_callback(PEVENT_RECORD rec) {
     try {
-        if (!g_etw_collector || rec->EventHeader.ProcessId <= 4) return;
+        InterlockedIncrement64(&g_etw_callbacks); // pid 가드 이전: 수신 콜백 수
+        // pid 0/4(System/Idle)와 -1(프로바이더 메타데이터 이벤트)은 제외
+        const DWORD pid = rec->EventHeader.ProcessId;
+        if (!g_etw_collector || pid <= 4 || pid >= 0xFFFFFFFE) return;
+        const USHORT id = rec->EventHeader.EventDescriptor.Id;
+        if (id != 12 && id != 15) return; // Create / Read 만 처리
         InterlockedIncrement64(&g_etw_seen);
         ULONG buf_size = 0;
-        if (TdhGetEventInformation(rec, 0, nullptr, nullptr, &buf_size) != ERROR_SUCCESS || buf_size == 0) return;
-        std::vector<BYTE> buf(buf_size);
+        // 주의: Buffer=NULL 로 크기를 물으면 ERROR_INSUFFICIENT_BUFFER(122) 가 정상 반환이다.
+        // ERROR_SUCCESS 만 허용하면 모든 이벤트가 여기서 버려진다.
+        ULONG trc = TdhGetEventInformation(rec, 0, nullptr, nullptr, &buf_size);
+        if ((trc != ERROR_SUCCESS && trc != ERROR_INSUFFICIENT_BUFFER) || buf_size == 0) return;
+        thread_local std::vector<BYTE> buf; // 이벤트마다 할당하지 않는다 (초당 수천 건)
+        if (buf.size() < buf_size) buf.resize(buf_size);
         auto *info = reinterpret_cast<PTRACE_EVENT_INFO>(buf.data());
         if (TdhGetEventInformation(rec, 0, nullptr, info, &buf_size) != ERROR_SUCCESS) return;
+
+        thread_local std::vector<wchar_t> strbuf;
+        if (strbuf.size() < 16384) strbuf.resize(16384);
         std::wstring file;
+        unsigned long long file_object = 0;
         for (ULONG i = 0; i < info->PropertyCount; ++i) {
             auto &prop = info->EventPropertyInfoArray[i];
             const wchar_t *pname = reinterpret_cast<const wchar_t *>(buf.data() + prop.NameOffset);
-            if (wcscmp(pname, L"FileName") != 0) continue;
-            wchar_t value_buf[32768];
             PROPERTY_DATA_DESCRIPTOR desc{};
             desc.PropertyName = reinterpret_cast<ULONGLONG>(pname);
             desc.ArrayIndex = 0;
-            ULONG value_size = sizeof(value_buf);
-            if (TdhGetProperty(rec, 0, nullptr, 1, &desc, value_size, reinterpret_cast<PBYTE>(value_buf)) != ERROR_SUCCESS) continue;
-            file = value_buf;
-            break;
+            if (id == 12 && wcscmp(pname, L"FileName") == 0) {
+                ULONG value_size = (ULONG)(strbuf.size() * sizeof(wchar_t));
+                if (TdhGetProperty(rec, 0, nullptr, 1, &desc, value_size, reinterpret_cast<PBYTE>(strbuf.data())) == ERROR_SUCCESS) {
+                    strbuf.back() = L'\0';
+                    file = strbuf.data();
+                }
+            } else if (wcscmp(pname, L"FileObject") == 0) {
+                ULONG value_size = sizeof(file_object);
+                if (TdhGetProperty(rec, 0, nullptr, 1, &desc, value_size, reinterpret_cast<PBYTE>(&file_object)) != ERROR_SUCCESS)
+                    file_object = 0;
+            }
         }
-        if (file.empty()) return;
-        std::wstring dos = dos_from_device(file);
-        std::wstring low = lower_w(dos);
-        if (!etw_path_in_scope(low)) return;
+        if (file_object == 0) return;
+
+        if (id == 12) {
+            // Create: 감시 범위 안 파일의 경로를 FileObject 에 기억한다 (예외 경로는 버린다)
+            if (file.empty()) return;
+            std::wstring dos = dos_from_device(file);
+            std::wstring low = lower_w(dos);
+            if (!etw_path_in_scope(low)) return;
+            fo_store(file_object, dos);
+            InterlockedIncrement64(&g_etw_creates_scope);
+            return;
+        }
+
+        // Read: FileObject 로 경로를 찾아 읽은 프로세스에 귀속한다
+        auto it = g_fo_names.find(file_object);
+        if (it == g_fo_names.end()) { InterlockedIncrement64(&g_etw_read_miss); return; }
+        InterlockedIncrement64(&g_etw_read_hit);
+        // 캐시된 경로도 범위/예외를 다시 확인 (감시 루트/예외는 정적이지만 안전하게)
+        if (!etw_path_in_scope(lower_w(it->second))) return;
         InterlockedIncrement64(&g_etw_scope);
-        std::wstring exe = pid_exe_name(rec->EventHeader.ProcessId);
-        if (InterlockedIncrement64(&g_etw_samples) <= 3)
-            logf("etw sample: pid=%lu exe=%ls file=%ls", rec->EventHeader.ProcessId, exe.c_str(), dos.c_str());
-        g_etw_collector->add_read(exe, dos);
+        std::wstring exe = pid_exe_name(pid);
+        if (InterlockedIncrement64(&g_etw_samples) <= 5)
+            logf("etw sample: pid=%lu exe=%ls file=%ls", pid, exe.c_str(), it->second.c_str());
+        g_etw_collector->add_read(exe, it->second);
     } catch (...) {
+    }
+}
+
+// 이전 실행이 강제 종료되며 남긴 home-usage-* 세션을 정리한다.
+// 커널 프로바이더는 시스템 로거 세션을 최대 8개까지만 다중화하므로, 쌓이면 새 세션이 제대로 동작하지 않는다.
+static void stop_stale_etw_sessions(const std::wstring &keep) {
+    struct P {
+        EVENT_TRACE_PROPERTIES p;
+        wchar_t name[128];
+    };
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ULONG count = 0;
+        ULONG rc = QueryAllTracesW(nullptr, 0, &count);
+        if (count == 0) return;
+        if (rc != ERROR_SUCCESS && rc != ERROR_INSUFFICIENT_BUFFER && rc != ERROR_MORE_DATA) return;
+        std::vector<P> arr(count);
+        std::vector<PEVENT_TRACE_PROPERTIES> ptrs(count);
+        for (ULONG i = 0; i < count; ++i) {
+            memset(&arr[i], 0, sizeof(P));
+            arr[i].p.Wnode.BufferSize = sizeof(P);
+            ptrs[i] = &arr[i].p;
+        }
+        ULONG got = count;
+        if (QueryAllTracesW(ptrs.data(), count, &got) != ERROR_SUCCESS) return;
+        for (ULONG i = 0; i < got; ++i) {
+            std::wstring n = arr[i].name;
+            if (n.rfind(L"home-usage-", 0) != 0 || n == keep) continue;
+            P tmp;
+            memset(&tmp, 0, sizeof(P));
+            tmp.p.Wnode.BufferSize = sizeof(P);
+            ULONG src = ControlTraceW(0, n.c_str(), &tmp.p, EVENT_TRACE_CONTROL_STOP);
+            logf("stale ETW session stopped: %ls (rc=%lu)", n.c_str(), src);
+        }
     }
 }
 
@@ -728,11 +821,14 @@ struct EtwReader {
             wchar_t drive[3] = {c, L':', L'\0'};
             wchar_t target[256];
             DWORD n = QueryDosDeviceW(drive, target, 256);
-            if (n > 0) g_device_map[lower_w(std::wstring(target, n))] = c;
+            // 주의: QueryDosDeviceW 반환 길이는 NUL 종결자(들)를 포함한다 (실측: "C:" -> 25, 문자열 23자).
+            // 반환 길이로 wstring 을 만들면 키 끝에 NUL 이 붙어 NT 경로 변환이 전부 실패한다.
+            if (n > 0) g_device_map[lower_w(std::wstring(target, wcslen(target)))] = c;
         }
 
         // 이전에 죽은 세션이 남아 있으면 정리한다
         stop_quiet();
+        stop_stale_etw_sessions(session_name);
 
         struct Props {
             EVENT_TRACE_PROPERTIES p;
@@ -748,7 +844,7 @@ struct EtwReader {
             props->p.FlushTimer = 1;
             props->p.BufferSize = 64;
             props->p.MinimumBuffers = 16;
-            props->p.MaximumBuffers = 64;
+            props->p.MaximumBuffers = 128;
             props->p.LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
             wcsncpy_s(props->name, session_name.c_str(), _TRUNCATE);
         };
@@ -781,8 +877,11 @@ struct EtwReader {
             return false;
         }
         static const GUID kernel_file_guid = {0xEDD08927, 0x9CC4, 0x4E65, {0xB9, 0x70, 0xC2, 0x56, 0x0F, 0xB5, 0xC2, 0x89}};
-        // FileIoRead 이벤트는 FILEIO 키워드가 함께 켜져 있어야 생성된다 (READ 만으로는 무이벤트)
-        constexpr ULONGLONG KEYWORD_READ = 0x20ULL | 0x100ULL | 0x10ULL; // FILEIO | READ | FILENAME
+        // 이벤트 12(Create)의 키워드는 CREATE(0x80)|FILEIO(0x20), 15(Read)는 READ(0x100)|FILEIO(0x20).
+        // CREATE 와 READ 만 켜면 Create/Read 만 받는다. FILEIO(0x20)까지 켜면 정리/정보조회/FSCTL 등
+        // 폭주 이벤트(13,14,16~34)가 초당 수만 건 밀려 대부분 유실된다 (실측: 60초에 22만 건 유실).
+        // Create 이벤트로 FileObject->경로를 배우고, Read 이벤트에서 그 경로를 찾는다.
+        constexpr ULONGLONG KEYWORD_READ = 0x80ULL | 0x100ULL; // CREATE | READ
         rc = EnableTraceEx2(session, &kernel_file_guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, KEYWORD_READ, 0, 0, nullptr);
         if (rc != ERROR_SUCCESS) {
             logf("ETW enable failed (%lu) - 관리자/서비스 권한이 필요하며, 변경 이벤트만으로 계속합니다", rc);
@@ -794,6 +893,7 @@ struct EtwReader {
         logfile.LoggerName = session_name.data();
         logfile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
         logfile.EventRecordCallback = &etw_callback;
+        logfile.BufferCallback = &etw_buffer_callback;
         trace = OpenTraceW(&logfile);
         if (trace == (TRACEHANDLE)-1) {
             logf("ETW OpenTrace failed (%lu)", GetLastError());
@@ -802,16 +902,23 @@ struct EtwReader {
         }
         running = true;
         g_etw_reader = this;
+        g_etw_callbacks = 0;
+        g_etw_buffers = 0;
         g_etw_seen = 0;
         g_etw_scope = 0;
         g_etw_samples = 0;
+        g_etw_creates_scope = 0;
+        g_etw_read_hit = g_etw_read_miss = 0;
+        g_fo_names.clear();
+        g_fo_order.clear();
         done_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         // 소비 스레드는 로컬 핸들 사본으로 ProcessTrace 를 돌리고, 끝나면 done_ev 를 신호한다.
         // (ProcessTrace 는 세션을 멈춰도 곧바로 돌아오지 않을 수 있어 join 만으로는 멈출 수 없다)
         TRACEHANDLE h = trace;
         thread = std::thread([this, h] {
             TRACEHANDLE local = h;
-            ProcessTrace(&local, 1, nullptr, nullptr);
+            ULONG prc = ProcessTrace(&local, 1, nullptr, nullptr);
+            logf("etw consumer: ProcessTrace returned %lu (buffers=%lld callbacks=%lld)", prc, (long long)g_etw_buffers, (long long)g_etw_callbacks);
             if (done_ev) SetEvent(done_ev);
         });
         logf("ETW Kernel-File read tracking started (session=%ls)", session_name.c_str());
@@ -993,8 +1100,10 @@ static int watch_all(UsageCollector &collector, const Options &opt, bool etw_on 
             unsigned long long bw = 0;
             unsigned long el = 0, rl = 0;
             if (g_etw_reader) g_etw_reader->query_stats(bw, el, rl);
-            logf("etw stats: seen=%lld in_scope=%lld session_buffers=%llu events_lost=%lu rt_lost=%lu (read tracking %s)",
-                 (long long)g_etw_seen, (long long)g_etw_scope, bw, el, rl, g_etw_scope > 0 ? "active" : "no events");
+            logf("etw stats: buf_cb=%lld callbacks=%lld seen=%lld in_scope=%lld fo_cache=%zu created_scope=%lld hit=%lld miss=%lld session_buffers=%llu events_lost=%lu rt_lost=%lu (read tracking %s)",
+                 (long long)g_etw_buffers, (long long)g_etw_callbacks, (long long)g_etw_seen, (long long)g_etw_scope,
+                 g_fo_names.size(), (long long)g_etw_creates_scope,
+                 (long long)g_etw_read_hit, (long long)g_etw_read_miss, bw, el, rl, g_etw_scope > 0 ? "active" : "no events");
         }
         if (opt.runtime_sec > 0 && std::chrono::steady_clock::now() - started > std::chrono::seconds(opt.runtime_sec)) {
             running = false;
@@ -1111,13 +1220,26 @@ static int collector_main(int argc, wchar_t **argv) {
     if (home_len > 0 && home_len < MAX_PATH) opt.root = home;
 
     // --config 사전 스캔 (기본: %LOCALAPPDATA%\home-folders-db\home-usage.ini)
-    std::wstring config_path;
-    for (int i = 1; i + 1 < argc; ++i)
-        if (std::wstring(argv[i]) == L"--config") config_path = argv[i + 1];
+    // 서비스(LocalSystem)는 LOCALAPPDATA 가 시스템 프로필이라 사용자 ini 를 못 찾는다.
+    // 그래서 --root 아래(<root>\AppData\Local\home-folders-db\home-usage.ini)의 사용자 설정도 찾아 읽는다.
+    std::wstring config_path, root_hint;
+    for (int i = 1; i + 1 < argc; ++i) {
+        std::wstring a = argv[i];
+        if (a == L"--config" && config_path.empty()) config_path = argv[i + 1];
+        else if (a == L"--root" && root_hint.empty()) root_hint = expand_env(argv[i + 1]);
+    }
     if (config_path.empty()) {
         wchar_t localapp[MAX_PATH] = L"";
         DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", localapp, MAX_PATH);
-        if (n > 0 && n < MAX_PATH) config_path = std::wstring(localapp) + L"\\home-folders-db\\home-usage.ini";
+        if (n > 0 && n < MAX_PATH) {
+            std::wstring p = std::wstring(localapp) + L"\\home-folders-db\\home-usage.ini";
+            if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) config_path = p;
+        }
+        if (config_path.empty() && !root_hint.empty()) {
+            std::wstring p = root_hint + L"\\AppData\\Local\\home-folders-db\\home-usage.ini";
+            if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) config_path = p;
+        }
+        if (config_path.empty()) config_path = (n > 0 && n < MAX_PATH) ? std::wstring(localapp) + L"\\home-folders-db\\home-usage.ini" : L"";
     }
     IniConfig cfg = config_path.empty() ? IniConfig{} : load_ini(config_path);
     if (!cfg.db.empty()) opt.db_path = cfg.db;

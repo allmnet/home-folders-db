@@ -79,6 +79,7 @@
                     <TextBlock x:Name="TbServiceState" FontWeight="SemiBold" Margin="6,0,14,0" VerticalAlignment="Center"/>
                     <Button x:Name="BtnSvcStart" Content="서비스 시작" Width="96" Click="SvcStart_Click"/>
                     <Button x:Name="BtnSvcStop" Content="서비스 중지" Width="96" Margin="6,0,0,0" Click="SvcStop_Click"/>
+                    <Button Content="상태 새로고침" Width="104" Margin="6,0,0,0" Click="SvcRefresh_Click"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <TextBlock Text="수집기 exe:" VerticalAlignment="Center"/>

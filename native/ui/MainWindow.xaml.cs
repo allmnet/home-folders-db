@@ -268,6 +268,13 @@ public partial class MainWindow : Window
     private void SvcStart_Click(object sender, RoutedEventArgs e) => ServiceStartStop(start: true);
     private void SvcStop_Click(object sender, RoutedEventArgs e) => ServiceStartStop(start: false);
 
+    private void SvcRefresh_Click(object sender, RoutedEventArgs e)
+    {
+        RefreshServiceUi();
+        UpdateCollectorMenu();
+        TbSettingsStatus.Text = $"서비스 상태: {ServiceControl.StateText()} (방금 갱신됨)";
+    }
+
     private async void ServiceStartStop(bool start)
     {
         try
@@ -275,7 +282,8 @@ public partial class MainWindow : Window
             ServiceControl.StartStop(start);
             TbSettingsStatus.Text = start ? "서비스 시작 요청됨 (UAC 승인 대기 중일 수 있음)…" : "서비스 중지 요청됨…";
             // 승격된 PowerShell이 실제로 적용할 때까지 상태 변화를 기다렸다가 표시를 갱신한다
-            for (int i = 0; i < 40; i++)
+            // (UAC 승인에 시간이 걸릴 수 있어 최대 60초 대기)
+            for (int i = 0; i < 120; i++)
             {
                 await Task.Delay(500);
                 if (ServiceControl.IsRunning() == start) break;
@@ -286,6 +294,9 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            // UAC 취소(1223) 등 실패 사유를 상태 라벨에도 남긴다 (설정 패널 하단 문구는 묻히기 쉬움)
+            if (TbServiceState != null)
+                TbServiceState.Text = $"{ServiceControl.StateText()} (전환 실패: {ex.Message})";
             TbSettingsStatus.Text = "서비스 전환 실패: " + ex.Message;
         }
     }

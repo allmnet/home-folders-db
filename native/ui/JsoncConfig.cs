@@ -200,6 +200,12 @@ public static class McpConfig
 /// <summary>home-usage Windows 서비스 설치/제거 (관리자 권한은 UAC 로 요청).</summary>
 public static class ServiceControl
 {
+    public static string StateText()
+    {
+        if (!Exists()) return "설치 안 됨";
+        return IsRunning() ? "실행 중" : "중지됨";
+    }
+
     public static bool IsRunning()
     {
         try

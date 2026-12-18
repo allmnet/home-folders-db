@@ -75,6 +75,12 @@
                     <CheckBox x:Name="CbService" Content="서비스로 실행 (부팅 시 자동 시작, 관리자 승인 필요) — 수집기 실행 방식은 이것 하나로 통일" VerticalAlignment="Center"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <TextBlock Text="서비스 상태:" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="TbServiceState" FontWeight="SemiBold" Margin="6,0,14,0" VerticalAlignment="Center"/>
+                    <Button x:Name="BtnSvcStart" Content="서비스 시작" Width="96" Click="SvcStart_Click"/>
+                    <Button x:Name="BtnSvcStop" Content="서비스 중지" Width="96" Margin="6,0,0,0" Click="SvcStop_Click"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <TextBlock Text="수집기 exe:" VerticalAlignment="Center"/>
                     <TextBox x:Name="TbCollectorExe" Width="460" Margin="6,0,6,0" VerticalContentAlignment="Center"/>
                     <Button Content="찾아보기..." Width="86" Click="BrowseCollector_Click"/>

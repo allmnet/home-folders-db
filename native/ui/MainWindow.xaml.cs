@@ -211,6 +211,7 @@ public partial class MainWindow : Window
             new System.Windows.Forms.ToolStripSeparator(),
             exit,
         });
+        menu.Opening += (_, _) => UpdateCollectorMenu(); // 열 때마다 현재 상태로 갱신
         _tray.ContextMenuStrip = menu;
         _tray.DoubleClick += (_, _) => ShowMain();
         UpdateCollectorMenu();
@@ -250,6 +251,43 @@ public partial class MainWindow : Window
             _collectorItem.Text = ServiceControl.IsRunning() ? "서비스 중지" : "서비스 시작";
         else
             _collectorItem.Text = Process.GetProcessesByName("home-usage").Length > 0 ? "수집기 중지" : "수집기 시작";
+        RefreshServiceUi();
+    }
+
+    // 설정 패널의 서비스 상태/버튼 활성화 갱신
+    private void RefreshServiceUi()
+    {
+        if (TbServiceState == null) return;
+        bool installed = ServiceControl.Exists();
+        bool running = installed && ServiceControl.IsRunning();
+        TbServiceState.Text = installed ? (running ? "실행 중 ●" : "중지됨 ○") : "설치 안 됨";
+        if (BtnSvcStart != null) BtnSvcStart.IsEnabled = installed && !running;
+        if (BtnSvcStop != null) BtnSvcStop.IsEnabled = installed && running;
+    }
+
+    private void SvcStart_Click(object sender, RoutedEventArgs e) => ServiceStartStop(start: true);
+    private void SvcStop_Click(object sender, RoutedEventArgs e) => ServiceStartStop(start: false);
+
+    private async void ServiceStartStop(bool start)
+    {
+        try
+        {
+            ServiceControl.StartStop(start);
+            TbSettingsStatus.Text = start ? "서비스 시작 요청됨 (UAC 승인 대기 중일 수 있음)…" : "서비스 중지 요청됨…";
+            // 승격된 PowerShell이 실제로 적용할 때까지 상태 변화를 기다렸다가 표시를 갱신한다
+            for (int i = 0; i < 40; i++)
+            {
+                await Task.Delay(500);
+                if (ServiceControl.IsRunning() == start) break;
+            }
+            RefreshServiceUi();
+            UpdateCollectorMenu();
+            TbSettingsStatus.Text = start ? $"서비스 상태: {ServiceControl.StateText()}" : $"서비스 상태: {ServiceControl.StateText()}";
+        }
+        catch (Exception ex)
+        {
+            TbSettingsStatus.Text = "서비스 전환 실패: " + ex.Message;
+        }
     }
 
     private void ToggleCollector()
@@ -259,7 +297,8 @@ public partial class MainWindow : Window
             if (ServiceControl.Exists())
             {
                 // 서비스 모드 하나로 통일: 시작/중지도 서비스를 통해서만 한다
-                ServiceControl.StartStop(!ServiceControl.IsRunning());
+                ServiceStartStop(!ServiceControl.IsRunning());
+                return;
             }
             else
             {
@@ -347,6 +386,7 @@ public partial class MainWindow : Window
         foreach (var ex in cfg.Excludes) LbExcludes.Items.Add(ex);
         CbUsageDetail.IsChecked = cfg.UsageDetail;
         CbService.IsChecked = _svcInitial = ServiceControl.Exists();
+        RefreshServiceUi();
         CbMcp.IsChecked = _mcpInitial = McpConfig.IsEnabled();
         string exe = AppConfig.FindCollectorExe();
         TbCollectorExe.Text = exe.Length > 0 ? exe : "";

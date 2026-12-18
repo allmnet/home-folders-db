@@ -687,13 +687,36 @@ static void WINAPI etw_callback(PEVENT_RECORD rec) {
     }
 }
 
+struct EtwReader;
+static EtwReader *g_etw_reader = nullptr; // 통계 조회용 (watch_all 에서 사용)
 struct EtwReader {
     std::wstring session_name;
     TRACEHANDLE session = 0;
     TRACEHANDLE trace = 0; // TRACEHANDLE 은 ULONG64 타입이다
     HANDLE done_ev = nullptr; // 소비 스레드 종료 신호
+    EVENT_TRACE_LOGFILEW logfile{}; // 소비자 구조체 (OpenTrace/ProcessTrace 동안 유효해야 함)
     std::thread thread;
     bool running = false;
+
+    // 세션 커널 측 통계: 프로바이더가 이벤트를 만들었는지(버퍼 기록) / 소비자에게 못 갔는지 확인용
+    void query_stats(unsigned long long &buffers_written, unsigned long &events_lost, unsigned long &rt_lost) {
+        buffers_written = 0;
+        events_lost = 0;
+        rt_lost = 0;
+        if (!session) return;
+        struct Props { EVENT_TRACE_PROPERTIES p; wchar_t name[128]; };
+        auto *props = new Props();
+        memset(props, 0, sizeof(*props));
+        props->p.Wnode.BufferSize = sizeof(Props);
+        props->p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        props->p.LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        if (ControlTraceW(session, session_name.c_str(), &props->p, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS) {
+            buffers_written = props->p.BuffersWritten;
+            events_lost = props->p.EventsLost;
+            rt_lost = props->p.RealTimeBuffersLost;
+        }
+        delete props;
+    }
 
     bool start(const std::wstring &name, UsageCollector *collector) {
         session_name = name;
@@ -715,20 +738,43 @@ struct EtwReader {
             EVENT_TRACE_PROPERTIES p;
             wchar_t name[128];
         };
-        auto *props = new Props();
-        memset(props, 0, sizeof(*props));
-        props->p.Wnode.BufferSize = sizeof(Props);
-        props->p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        props->p.Wnode.ClientContext = 1;
-        props->p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        props->p.FlushTimer = 1;
-        props->p.BufferSize = 64;
-        props->p.MinimumBuffers = 16;
-        props->p.MaximumBuffers = 64;
-        props->p.LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-        wcsncpy_s(props->name, session_name.c_str(), _TRUNCATE);
+        auto build_props = [&](Props *props, ULONG mode, const GUID &guid) {
+            memset(props, 0, sizeof(*props));
+            props->p.Wnode.BufferSize = sizeof(Props);
+            props->p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            props->p.Wnode.Guid = guid;
+            props->p.Wnode.ClientContext = 1;
+            props->p.LogFileMode = mode;
+            props->p.FlushTimer = 1;
+            props->p.BufferSize = 64;
+            props->p.MinimumBuffers = 16;
+            props->p.MaximumBuffers = 64;
+            props->p.LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+            wcsncpy_s(props->name, session_name.c_str(), _TRUNCATE);
+        };
+        // 커널 프로바이더(Microsoft-Windows-Kernel-File/Process 등)는 시스템 로거 세션에서만 이벤트를 전달한다.
+        // 일반 REAL_TIME 세션에서는 EnableTraceEx2 가 성공해도 이벤트가 한 건도 오지 않는다.
+        // LogFileMode 에 EVENT_TRACE_SYSTEM_LOGGER_MODE, Wnode.Guid 에는 고유 GUID(0/SystemTraceControlGuid 아님).
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        unsigned long long mix = (unsigned long long)qpc.QuadPart ^ ((unsigned long long)GetCurrentProcessId() << 32) ^ (unsigned long long)GetTickCount64();
+        GUID session_guid{};
+        session_guid.Data1 = (unsigned long)(mix & 0xFFFFFFFFu);
+        session_guid.Data2 = (unsigned short)((mix >> 32) & 0xFFFF);
+        session_guid.Data3 = (unsigned short)((GetCurrentThreadId() ^ 0x5A5A) & 0xFFFF);
+        for (int i = 0; i < 8; ++i) {
+            mix ^= mix << 13; mix ^= mix >> 7; mix ^= mix << 17;
+            session_guid.Data4[i] = (unsigned char)(mix & 0xFF);
+        }
 
+        auto *props = new Props();
+        build_props(props, EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE, session_guid);
         ULONG rc = StartTraceW(&session, session_name.c_str(), &props->p);
+        if (rc != ERROR_SUCCESS) {
+            logf("ETW start (system logger) failed (%lu), retrying as plain real-time session", rc);
+            build_props(props, EVENT_TRACE_REAL_TIME_MODE, session_guid);
+            rc = StartTraceW(&session, session_name.c_str(), &props->p);
+        }
         delete props;
         if (rc != ERROR_SUCCESS) {
             logf("ETW start failed (%lu) - 관리자/서비스 권한이 필요하며, 변경 이벤트만으로 계속합니다", rc);
@@ -743,17 +789,19 @@ struct EtwReader {
             stop_quiet();
             return false;
         }
-        EVENT_TRACE_LOGFILEW log{};
-        log.LoggerName = session_name.data();
-        log.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        log.EventRecordCallback = &etw_callback;
-        trace = OpenTraceW(&log);
+        // 소비자 구조체는 OpenTrace 이후에도 유효해야 하므로 멤버로 둔다 (지역 변수 수명 문제 방지)
+        memset(&logfile, 0, sizeof(logfile));
+        logfile.LoggerName = session_name.data();
+        logfile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        logfile.EventRecordCallback = &etw_callback;
+        trace = OpenTraceW(&logfile);
         if (trace == (TRACEHANDLE)-1) {
-            logf("ETW OpenTrace failed (%lu)\n", GetLastError());
+            logf("ETW OpenTrace failed (%lu)", GetLastError());
             stop_quiet();
             return false;
         }
         running = true;
+        g_etw_reader = this;
         g_etw_seen = 0;
         g_etw_scope = 0;
         g_etw_samples = 0;
@@ -807,6 +855,7 @@ struct EtwReader {
             done_ev = nullptr;
         }
         g_etw_collector = nullptr;
+        g_etw_reader = nullptr;
     }
 };
 
@@ -941,8 +990,11 @@ static int watch_all(UsageCollector &collector, const Options &opt, bool etw_on 
         if (etw_on) collector.flush_reads();
         if (etw_on && std::chrono::steady_clock::now() - last_stats > std::chrono::seconds(60)) {
             last_stats = std::chrono::steady_clock::now();
-            logf("etw stats: seen=%lld in_scope=%lld (read tracking %s)",
-                 (long long)g_etw_seen, (long long)g_etw_scope, g_etw_scope > 0 ? "active" : "no events");
+            unsigned long long bw = 0;
+            unsigned long el = 0, rl = 0;
+            if (g_etw_reader) g_etw_reader->query_stats(bw, el, rl);
+            logf("etw stats: seen=%lld in_scope=%lld session_buffers=%llu events_lost=%lu rt_lost=%lu (read tracking %s)",
+                 (long long)g_etw_seen, (long long)g_etw_scope, bw, el, rl, g_etw_scope > 0 ? "active" : "no events");
         }
         if (opt.runtime_sec > 0 && std::chrono::steady_clock::now() - started > std::chrono::seconds(opt.runtime_sec)) {
             running = false;

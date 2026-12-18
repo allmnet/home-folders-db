@@ -20,6 +20,7 @@
 #include <tdh.h>
 
 #include <mutex>
+#include <share.h>
 #include <thread>
 #include <unordered_set>
 
@@ -105,7 +106,8 @@ static void open_log_file(const std::wstring &path) {
         MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
     FILE *f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"ab") == 0) g_log_file = f;
+    // _SH_DENYNO: 서비스(LocalSystem)가 열어둬도 사용자 도구가 로그를 읽을 수 있게 공유한다
+    if (_fsopen_s(&f, path.c_str(), L"ab", _SH_DENYNO) == 0) g_log_file = f;
 }
 
 static void logf(const char *fmt, ...) {
@@ -722,7 +724,8 @@ struct EtwReader {
             return false;
         }
         static const GUID kernel_file_guid = {0xEDD08927, 0x9CC4, 0x4E65, {0xB9, 0x70, 0xC2, 0x56, 0x0F, 0xB5, 0xC2, 0x89}};
-        constexpr ULONGLONG KEYWORD_READ = 0x100ULL | 0x10ULL; // READ | FILENAME
+        // FileIoRead 이벤트는 FILEIO 키워드가 함께 켜져 있어야 생성된다 (READ 만으로는 무이벤트)
+        constexpr ULONGLONG KEYWORD_READ = 0x20ULL | 0x100ULL | 0x10ULL; // FILEIO | READ | FILENAME
         rc = EnableTraceEx2(session, &kernel_file_guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, KEYWORD_READ, 0, 0, nullptr);
         if (rc != ERROR_SUCCESS) {
             logf("ETW enable failed (%lu) - 관리자/서비스 권한이 필요하며, 변경 이벤트만으로 계속합니다", rc);
@@ -904,6 +907,9 @@ static void WINAPI svc_ctrl_handler(DWORD code) {
 
 static int collector_main(int argc, wchar_t **argv);
 
+static int g_svc_argc = 0;
+static wchar_t **g_svc_argv = nullptr; // wmain 원본 커맨드라인 (SCM 은 ServiceMain 에 인자를 넘기지 않음)
+
 static void WINAPI svc_main(DWORD argc, wchar_t **argv) {
     // SCM 이 넘겨주는 argv[0] 이 서비스 이름이다 (설치 스크립트의 -Name 과 일치해야 한다)
     const wchar_t *svc_name = (argc > 0 && argv[0] && argv[0][0]) ? argv[0] : L"home-usage";
@@ -917,7 +923,12 @@ static void WINAPI svc_main(DWORD argc, wchar_t **argv) {
     svc_set_state(SERVICE_START_PENDING, 30000);
     logf("svc_main: START_PENDING reported, calling collector_main");
 
-    int rc = collector_main(argc, argv);
+    // 중요: SCM 은 ImagePath 의 인자(--db 등)를 ServiceMain 에 넘기지 않는다(argc=1).
+    // wmain 이 캡처한 원본 argv 를 재구성해 collector_main 에 넘겨야 실제 인수가 적용된다.
+    std::vector<wchar_t *> full_argv;
+    full_argv.push_back(const_cast<wchar_t *>(svc_name));
+    for (int i = 1; i < g_svc_argc; ++i) full_argv.push_back(g_svc_argv[i]);
+    int rc = collector_main((int)full_argv.size(), full_argv.data());
     logf("svc_main: collector_main returned %d", rc);
 
     svc_set_state(SERVICE_STOPPED);
@@ -930,6 +941,8 @@ static void WINAPI svc_main(DWORD argc, wchar_t **argv) {
 static std::wstring g_service_name = L"home-usage"; // --service-name 으로 변경 가능 (테이블 수명 유지)
 
 int wmain(int argc, wchar_t **argv) {
+    g_svc_argc = argc;
+    g_svc_argv = argv;
     for (int i = 0; i + 1 < argc; ++i)
         if (std::wstring(argv[i]) == L"--service-name") g_service_name = argv[i + 1];
     // 로그는 어떤 경로로 죽든 기록이 남도록 가장 먼저 연다 (--log 인수 우선)
@@ -1037,6 +1050,17 @@ static int collector_main(int argc, wchar_t **argv) {
     }
 
     apply_low_priority();
+    // 상대 DB 경로는 현재 디렉터리(서비스=C:\Windows\System32)가 아닌 exe 폴더 기준으로 해석한다
+    if (!opt.db_path.empty() && opt.db_path[0] != L'\\' &&
+        !(opt.db_path.size() > 1 && opt.db_path[1] == L':')) {
+        wchar_t exe_path[MAX_PATH * 2];
+        DWORD n = GetModuleFileNameW(nullptr, exe_path, MAX_PATH * 2);
+        if (n > 0) {
+            std::wstring dir(exe_path, n);
+            size_t pos = dir.find_last_of(L'\\');
+            if (pos != std::wstring::npos) opt.db_path = dir.substr(0, pos + 1) + opt.db_path;
+        }
+    }
     logf("collector_main: opening db %ls", opt.db_path.c_str());
     Sqlite db;
     if (!db.open(opt.db_path)) {

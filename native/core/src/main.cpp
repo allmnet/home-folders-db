@@ -97,7 +97,7 @@ static FILE *g_log_file = nullptr;
 
 // 로그 파일 (1MB 넘으면 .1 로 회전 후 새로 시작)
 static void open_log_file(const std::wstring &path) {
-    if (path.empty()) return;
+    if (path.empty() || g_log_file) return;
     WIN32_FILE_ATTRIBUTE_DATA attr{};
     if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr) &&
         (attr.nFileSizeHigh > 0 || attr.nFileSizeLow > 1024 * 1024)) {
@@ -907,12 +907,18 @@ static int collector_main(int argc, wchar_t **argv);
 static void WINAPI svc_main(DWORD argc, wchar_t **argv) {
     // SCM 이 넘겨주는 argv[0] 이 서비스 이름이다 (설치 스크립트의 -Name 과 일치해야 한다)
     const wchar_t *svc_name = (argc > 0 && argv[0] && argv[0][0]) ? argv[0] : L"home-usage";
+    logf("svc_main entered (argc=%lu, name=%ls)", argc, svc_name);
     g_svc_status = RegisterServiceCtrlHandlerW(svc_name, svc_ctrl_handler);
-    if (!g_svc_status) return;
+    if (!g_svc_status) {
+        logf("RegisterServiceCtrlHandlerW failed (%lu)", GetLastError());
+        return;
+    }
     g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     svc_set_state(SERVICE_START_PENDING, 30000);
+    logf("svc_main: START_PENDING reported, calling collector_main");
 
     int rc = collector_main(argc, argv);
+    logf("svc_main: collector_main returned %d", rc);
 
     svc_set_state(SERVICE_STOPPED);
     g_svc_state.dwWin32ExitCode = (DWORD)rc;
@@ -926,6 +932,17 @@ static std::wstring g_service_name = L"home-usage"; // --service-name 으로 변
 int wmain(int argc, wchar_t **argv) {
     for (int i = 0; i + 1 < argc; ++i)
         if (std::wstring(argv[i]) == L"--service-name") g_service_name = argv[i + 1];
+    // 로그는 어떤 경로로 죽든 기록이 남도록 가장 먼저 연다 (--log 인수 우선)
+    for (int i = 0; i + 1 < argc; ++i)
+        if (std::wstring(argv[i]) == L"--log" || std::wstring(argv[i]) == L"--db") {
+            if (std::wstring(argv[i]) == L"--log") {
+                std::wstring lp = expand_env(argv[i + 1]);
+                size_t pos = lp.find_last_of(L"\\/");
+                if (pos != std::wstring::npos) CreateDirectoryW(lp.substr(0, pos).c_str(), nullptr);
+                open_log_file(lp);
+            }
+        }
+    logf("process starting (argc=%d)", argc);
     for (int i = 1; i < argc; ++i) {
         if (std::wstring(argv[i]) == L"--service") {
             SERVICE_TABLE_ENTRYW table[] = {{g_service_name.data(), svc_main}, {nullptr, nullptr}};
@@ -1020,11 +1037,13 @@ static int collector_main(int argc, wchar_t **argv) {
     }
 
     apply_low_priority();
+    logf("collector_main: opening db %ls", opt.db_path.c_str());
     Sqlite db;
     if (!db.open(opt.db_path)) {
         logf("cannot open database");
         return 2;
     }
+    logf("collector_main: db opened, initializing collector");
     UsageCollector collector(db, opt);
     collector.set_self_db_path(opt.db_path);
     collector.set_excludes(opt.excludes);
@@ -1032,6 +1051,7 @@ static int collector_main(int argc, wchar_t **argv) {
         logf("cannot initialize tables");
         return 2;
     }
+    logf("collector_main: init done (folders loaded), roots=%zu", opt.roots.size());
     EtwReader etw;
     bool etw_on = false;
     if (opt.use_etw) {

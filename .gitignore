@@ -17,6 +17,7 @@ __pycache__/
 
 # 네이티브 빌드 산출물
 native/core/build/
+native/core/build2/
 native/db/build/
 native/ui/bin/
 native/ui/obj/

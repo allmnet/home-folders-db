@@ -75,6 +75,7 @@ static constexpr DWORD RmRebootReasonNone_ = 0;
 #include <cstdlib>
 #include <cwchar>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -107,7 +108,8 @@ static void open_log_file(const std::wstring &path) {
     }
     FILE *f = nullptr;
     // _SH_DENYNO: 서비스(LocalSystem)가 열어둬도 사용자 도구가 로그를 읽을 수 있게 공유한다
-    if (_fsopen_s(&f, path.c_str(), L"ab", _SH_DENYNO) == 0) g_log_file = f;
+    f = _wfsopen(path.c_str(), L"ab", _SH_DENYNO);
+    if (f) g_log_file = f;
 }
 
 static void logf(const char *fmt, ...) {
@@ -608,6 +610,9 @@ static std::vector<std::wstring> g_etw_roots_low;
 static std::map<std::wstring, wchar_t> g_device_map; // \device\harddiskvolume3 -> 'C'
 static std::mutex g_pid_mutex;
 static std::unordered_map<DWORD, std::wstring> g_pid_cache;
+static volatile LONG64 g_etw_seen = 0;    // 콜백에 도착한 Kernel-File 이벤트 수
+static volatile LONG64 g_etw_scope = 0;   // 그중 감시 루트/예외 통과분
+static volatile LONG64 g_etw_samples = 0; // 샘플 로그 출력 횟수
 
 static bool etw_path_in_scope(const std::wstring &file_low) {
     if (g_etw_collector && g_etw_collector->is_excluded_path(file_low)) return false;
@@ -649,6 +654,7 @@ static std::wstring dos_from_device(const std::wstring &nt_path) {
 static void WINAPI etw_callback(PEVENT_RECORD rec) {
     try {
         if (!g_etw_collector || rec->EventHeader.ProcessId <= 4) return;
+        InterlockedIncrement64(&g_etw_seen);
         ULONG buf_size = 0;
         if (TdhGetEventInformation(rec, 0, nullptr, nullptr, &buf_size) != ERROR_SUCCESS || buf_size == 0) return;
         std::vector<BYTE> buf(buf_size);
@@ -672,7 +678,11 @@ static void WINAPI etw_callback(PEVENT_RECORD rec) {
         std::wstring dos = dos_from_device(file);
         std::wstring low = lower_w(dos);
         if (!etw_path_in_scope(low)) return;
-        g_etw_collector->add_read(pid_exe_name(rec->EventHeader.ProcessId), dos);
+        InterlockedIncrement64(&g_etw_scope);
+        std::wstring exe = pid_exe_name(rec->EventHeader.ProcessId);
+        if (InterlockedIncrement64(&g_etw_samples) <= 3)
+            logf("etw sample: pid=%lu exe=%ls file=%ls", rec->EventHeader.ProcessId, exe.c_str(), dos.c_str());
+        g_etw_collector->add_read(exe, dos);
     } catch (...) {
     }
 }
@@ -681,6 +691,7 @@ struct EtwReader {
     std::wstring session_name;
     TRACEHANDLE session = 0;
     TRACEHANDLE trace = 0; // TRACEHANDLE 은 ULONG64 타입이다
+    HANDLE done_ev = nullptr; // 소비 스레드 종료 신호
     std::thread thread;
     bool running = false;
 
@@ -743,7 +754,18 @@ struct EtwReader {
             return false;
         }
         running = true;
-        thread = std::thread([this] { ProcessTrace(&trace, 1, nullptr, nullptr); });
+        g_etw_seen = 0;
+        g_etw_scope = 0;
+        g_etw_samples = 0;
+        done_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        // 소비 스레드는 로컬 핸들 사본으로 ProcessTrace 를 돌리고, 끝나면 done_ev 를 신호한다.
+        // (ProcessTrace 는 세션을 멈춰도 곧바로 돌아오지 않을 수 있어 join 만으로는 멈출 수 없다)
+        TRACEHANDLE h = trace;
+        thread = std::thread([this, h] {
+            TRACEHANDLE local = h;
+            ProcessTrace(&local, 1, nullptr, nullptr);
+            if (done_ev) SetEvent(done_ev);
+        });
         logf("ETW Kernel-File read tracking started (session=%ls)", session_name.c_str());
         return true;
     }
@@ -758,10 +780,32 @@ struct EtwReader {
     void stop() {
         if (!running) return;
         running = false;
+        logf("etw.stop: stopping session");
         stop_quiet();
-        if (thread.joinable()) thread.join();
+        DWORD w = done_ev ? WaitForSingleObject(done_ev, 3000) : WAIT_OBJECT_0;
+        logf("etw.stop: consumer %s", w == WAIT_OBJECT_0 ? "exited" : "still running");
+        if (w != WAIT_OBJECT_0) {
+            // ProcessTrace 가 세션 정지로 깨어나지 않는 경우: CloseTrace 로 강제 해제
+            logf("etw.stop: forcing CloseTrace");
+            if (trace != 0 && trace != (TRACEHANDLE)-1) CloseTrace(trace);
+            w = done_ev ? WaitForSingleObject(done_ev, 2000) : WAIT_OBJECT_0;
+        }
+        if (thread.joinable()) {
+            if (w == WAIT_OBJECT_0) {
+                thread.join();
+                logf("etw.stop: consumer joined");
+            } else {
+                // 프로세스가 곧 종료되므로 남은 스레드는 떼어낸다 (콜백은 null 가드로 무시됨)
+                logf("etw.stop: consumer did not exit, detaching");
+                thread.detach();
+            }
+        }
         if (trace != 0 && trace != (TRACEHANDLE)-1) CloseTrace(trace);
         trace = 0;
+        if (done_ev && w == WAIT_OBJECT_0) {
+            CloseHandle(done_ev);
+            done_ev = nullptr;
+        }
         g_etw_collector = nullptr;
     }
 };
@@ -796,9 +840,13 @@ static bool start_read(RootWatch &rw) {
 }
 
 static int watch_all(UsageCollector &collector, const Options &opt, bool etw_on = false) {
-    std::vector<RootWatch> roots;
+    // 중요: RootWatch 를 vector 값으로 두면 재할당/이동 때 OVERLAPPED 주소가 바뀐다.
+    // 커널은 원래 주소에 완료를 기록하므로 GetOverlappedResult 가 ERROR_IO_INCOMPLETE(996) 를 낸다.
+    // 힙에 고정해 주소를 불변으로 유지한다.
+    std::vector<std::unique_ptr<RootWatch>> roots;
     for (auto &root : opt.roots) {
-        RootWatch rw;
+        auto up = std::make_unique<RootWatch>();
+        RootWatch &rw = *up;
         rw.root = root;
         rw.dir = CreateFileW(root.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
@@ -808,41 +856,47 @@ static int watch_all(UsageCollector &collector, const Options &opt, bool etw_on 
         }
         rw.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         rw.ov.hEvent = rw.ev;
-        rw.buffer.resize(64 * 1024);
+        rw.buffer.resize(256 * 1024); // 버퍼에 여유를 둬 폭주 시 이벤트 유실을 줄인다
         if (!start_read(rw)) {
             CloseHandle(rw.ev);
             CloseHandle(rw.dir);
             continue;
         }
         logf("watching %ls", root.c_str());
-        roots.push_back(std::move(rw));
+        roots.push_back(std::move(up));
     }
     if (roots.empty()) return 1;
     logf("usage_detail=%s, interval=%ds, roots=%zu", opt.usage_detail ? "on" : "off", opt.interval_sec, roots.size());
     svc_set_state(SERVICE_RUNNING, 0); // 루트가 열린 뒤에야 RUNNING 보고
 
     std::vector<HANDLE> events;
-    for (auto &rw : roots) events.push_back(rw.ev);
+    for (auto &up : roots) events.push_back(up->ev);
     if (g_stop_event) events.push_back(g_stop_event); // 중지 이벤트는 항상 마지막 원소
     auto started = std::chrono::steady_clock::now();
+    auto last_stats = started;
     bool running = true;
+    int exit_rc = 1; // 중지 요청 없이 끝나면 비정상 종료(1) → SCM 실패 복구로 재시작 유도
 
     while (running) {
-        if (g_stop_requested) break; // 서비스 중지 요청
+        if (g_stop_requested) { logf("stop already requested (control handler) - leaving watch loop"); exit_rc = 0; break; } // 서비스 중지 요청
         const size_t root_count = roots.size(); // 루트가 제거되면 중지 이벤트 위치도 함께 이동한다
         DWORD w = WaitForMultipleObjects((DWORD)events.size(), events.data(), FALSE, (DWORD)opt.interval_sec * 1000);
         if (g_stop_event && w == WAIT_OBJECT_0 + root_count) {
+            logf("stop requested - leaving watch loop");
+            exit_rc = 0;
             break; // 중지 이벤트 -> 즉시 종료 (interval 대기와 무관)
         } else if (w == WAIT_TIMEOUT) {
             // 이벤트 없음: 유휴. 종료 조건만 확인한다 (읽기는 계속 pending).
         } else if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + root_count) {
-            RootWatch &rw = roots[w - WAIT_OBJECT_0];
+            const size_t idx = w - WAIT_OBJECT_0;
+            RootWatch &rw = *roots[idx];
             DWORD bytes = 0;
-            if (GetOverlappedResult(rw.dir, &rw.ov, &bytes, FALSE)) {
+            bool ok = GetOverlappedResult(rw.dir, &rw.ov, &bytes, FALSE) != 0;
+            bool lost = false; // 버퍼 넘침으로 이벤트 일부 유실 (핸들은 정상 → 재스캔만 요청하고 계속)
+            if (ok) {
                 std::set<std::wstring> pending;
                 if (bytes == 0) {
-                    logf("buffer overflow on %ls: events lost, requesting rescan", rw.root.c_str());
-                    collector.request_scan("events_lost", "ReadDirectoryChangesW buffer overflow - 일부 이벤트 유실, 전체 재스캔 권장");
+                    lost = true;
                 } else {
                     BYTE *p = rw.buffer.data();
                     for (;;) {
@@ -854,32 +908,58 @@ static int watch_all(UsageCollector &collector, const Options &opt, bool etw_on 
                 }
                 // 이벤트 직후 즉시 처리 (파일이 사라지기 전에 귀속). 비용은 폴더 캐시가 제한.
                 if (!pending.empty()) collector.on_files_changed(pending);
+            } else {
+                DWORD err = GetLastError();
+                lost = (err == ERROR_NOTIFY_ENUM_DIR); // 122: 통지 버퍼 넘침
+                if (!lost) logf("GetOverlappedResult failed on %ls (err=%lu, bytes=%lu)", rw.root.c_str(), err, bytes);
+            }
+            if (lost) {
+                logf("buffer overflow on %ls: events lost, requesting rescan", rw.root.c_str());
+                collector.request_scan("events_lost", "ReadDirectoryChangesW buffer overflow - 일부 이벤트 유실, 전체 재스캔 권장");
+            }
+            if (ok || lost) {
                 if (!start_read(rw)) {
-                    logf("read failed on %ls, stopping that root", rw.root.c_str());
-                    events.erase(events.begin() + (w - WAIT_OBJECT_0));
+                    logf("read failed on %ls (err=%lu), dropping that root", rw.root.c_str(), GetLastError());
                     CloseHandle(rw.ev);
                     CloseHandle(rw.dir);
-                    roots.erase(roots.begin() + (w - WAIT_OBJECT_0));
-                    if (events.empty()) running = false;
+                    events.erase(events.begin() + idx);
+                    roots.erase(roots.begin() + idx);
+                    if (roots.empty()) { logf("no watch roots left"); running = false; }
                 }
             } else {
-                running = false;
+                // 핸들이 죽었다: 그 루트만 정리하고 나머지 감시는 계속한다
+                CloseHandle(rw.ev);
+                CloseHandle(rw.dir);
+                events.erase(events.begin() + idx);
+                roots.erase(roots.begin() + idx);
+                if (roots.empty()) { logf("no watch roots left"); running = false; }
             }
         } else {
+            logf("WaitForMultipleObjects returned unexpected w=%lu (err=%lu) - leaving watch loop", w, GetLastError());
             break;
         }
         if (etw_on) collector.flush_reads();
-        if (opt.runtime_sec > 0 && std::chrono::steady_clock::now() - started > std::chrono::seconds(opt.runtime_sec))
+        if (etw_on && std::chrono::steady_clock::now() - last_stats > std::chrono::seconds(60)) {
+            last_stats = std::chrono::steady_clock::now();
+            logf("etw stats: seen=%lld in_scope=%lld (read tracking %s)",
+                 (long long)g_etw_seen, (long long)g_etw_scope, g_etw_scope > 0 ? "active" : "no events");
+        }
+        if (opt.runtime_sec > 0 && std::chrono::steady_clock::now() - started > std::chrono::seconds(opt.runtime_sec)) {
             running = false;
+            exit_rc = 0; // 테스트 실행 종료
+        }
     }
     if (etw_on) collector.flush_reads();
-    for (auto &rw : roots) {
+    logf("closing %zu watch root(s)", roots.size());
+    for (auto &up : roots) {
+        RootWatch &rw = *up;
         CancelIo(rw.dir);
         WaitForSingleObject(rw.ev, INFINITE);
         CloseHandle(rw.ev);
         CloseHandle(rw.dir);
     }
-    return 0;
+    logf("watch roots closed");
+    return exit_rc;
 }
 
 // ------------------------------------------------------------------ Windows 서비스 모드

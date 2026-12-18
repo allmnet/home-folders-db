@@ -123,6 +123,7 @@ public partial class MainWindow : Window
 
     private readonly ObservableCollection<FolderItem> _view = new();
     private List<FolderItem> _all = new();
+    private long _totalDedupBytes; // 전체 합계(부모 안에 포함된 자식 폴더 크기는 제외)
     private string _dbPath = "";
     private bool _ready; // XAML 초기화 중 이벤트가 먼저 오는 것을 막는다
     private System.Windows.Forms.NotifyIcon? _tray;
@@ -547,6 +548,18 @@ public partial class MainWindow : Window
                 HasDetailUsage = reader.IsDBNull(17) ? false : reader.GetString(17).Length > 0,
             });
         }
+        // 폴더 행에는 부모와 그 안의 하위 폴더가 둘 다 들어 있다 (예: .android 와 .android\avd).
+        // 전체 합계는 최상위(다른 추적 폴더에 포함되지 않는) 행만 더해 중복을 없앤다.
+        long dedup = 0;
+        var tops = new List<string>();
+        foreach (var it in _all.OrderBy(i => i.Path.Length))
+        {
+            string p = it.Path.TrimEnd('\\') + "\\";
+            if (tops.Any(t => p.StartsWith(t, StringComparison.OrdinalIgnoreCase))) continue;
+            tops.Add(p);
+            dedup += it.SizeBytes;
+        }
+        _totalDedupBytes = dedup;
         TbStatus.Text = $"폴더 {_all.Count}개 로드됨";
         ApplyFilters();
     }
@@ -572,7 +585,8 @@ public partial class MainWindow : Window
         _view.Clear();
         foreach (var item in list) _view.Add(item);
         int observed = _all.Count(i => i.LastUsedAt is not null);
-        TbStatus.Text = $"{list.Count}개 표시 / 전체 {_all.Count}개 · 합계 {FolderItem.Human(list.Sum(i => i.SizeBytes))} · 관찰된 폴더 {observed}개";
+        long shownBytes = list.Sum(i => i.SizeBytes);
+        TbStatus.Text = $"{list.Count}개 표시 / 전체 {_all.Count}개 · 표시 합계 {FolderItem.Human(shownBytes)} · 전체 합계 {FolderItem.Human(_totalDedupBytes)} (하위 폴더 중복 제외) · 관찰된 폴더 {observed}개";
     }
 
     private void Filter_Changed(object sender, RoutedEventArgs e) => ApplyFilters();

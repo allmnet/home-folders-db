@@ -3,6 +3,7 @@
 
 #include <tlhelp32.h>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -140,10 +141,22 @@ static bool ends_with_ci(const wchar_t *s, const wchar_t *suffix) {
     return n >= m && _wcsicmp(s + n - m, suffix) == 0;
 }
 
-FolderInfo scan_folder(const std::wstring &top) {
+using StopPredicate = std::function<bool(const std::wstring &full_low, const wchar_t *name_low)>;
+using StoppedDir = std::pair<std::wstring, FolderInfo>;
+
+static FolderInfo scan_folder_ex(const std::wstring &top, const StopPredicate &stop,
+                                 std::vector<StoppedDir> *stopped, int guard);
+
+FolderInfo scan_folder(const std::wstring &top) { return scan_folder_ex(top, {}, nullptr, 0); }
+
+// stop 이 참인 디렉터리는 내려가지 않고 따로 스캔한 뒤, 그 통계를 부모에 합산한다.
+// (부모 워크와 하위 스캔이 같은 파일을 두 번 걷지 않도록)
+static FolderInfo scan_folder_ex(const std::wstring &top, const StopPredicate &stop,
+                                 std::vector<StoppedDir> *stopped, int guard) {
     FolderInfo fi;
     ULARGE_INTEGER newest{}, oldest{};
     bool has_new = false, has_old = false;
+    std::string child_newest, child_oldest;
     // 사용중 판정용: 가장 최근 수정된 파일 3개만 유지
     std::vector<std::pair<ULONGLONG, std::wstring>> probes;
     std::vector<std::pair<std::wstring, int>> stack{{top, 0}};
@@ -159,7 +172,26 @@ FolderInfo scan_folder(const std::wstring &top) {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 if (fd.dwFileAttributes & REPARSE) continue;
                 fi.dirs++;
-                stack.push_back({dir + L"\\" + fd.cFileName, depth + 1});
+                std::wstring child = dir + L"\\" + fd.cFileName;
+                if (stop && guard < 32 && stop(lower_w(child), fd.cFileName)) {
+                    std::vector<StoppedDir> nested;
+                    FolderInfo ci = scan_folder_ex(child, stop, stopped ? &nested : nullptr, guard + 1);
+                    fi.size += ci.size;
+                    fi.files += ci.files;
+                    fi.dirs += ci.dirs;
+                    if (!ci.newest.empty() && (child_newest.empty() || ci.newest > child_newest)) child_newest = ci.newest;
+                    if (!ci.oldest.empty() && (child_oldest.empty() || ci.oldest < child_oldest)) child_oldest = ci.oldest;
+                    for (auto &[k, v] : ci.exts) fi.exts[k] += v;
+                    for (auto &s : ci.samples) { if (fi.samples.size() >= 40) break; fi.samples.push_back(s); }
+                    for (auto &x : ci.exes) { if (fi.exes.size() >= 30) break; fi.exes.push_back(x); }
+                    for (auto &p : ci.probe_files) { if (fi.probe_files.size() >= 32) break; fi.probe_files.push_back(p); }
+                    if (stopped) {
+                        for (auto &row : nested) stopped->push_back(std::move(row));
+                        stopped->push_back({child, std::move(ci)});
+                    }
+                } else {
+                    stack.push_back({child, depth + 1});
+                }
             } else {
                 fi.size += ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
                 fi.files++;
@@ -203,6 +235,8 @@ FolderInfo scan_folder(const std::wstring &top) {
     }
     if (has_new) { FILETIME ft{newest.LowPart, (DWORD)newest.HighPart}; fi.newest = filetime_to_local_iso(ft); }
     if (has_old) { FILETIME ft{oldest.LowPart, (DWORD)oldest.HighPart}; fi.oldest = filetime_to_local_iso(ft); }
+    if (!child_newest.empty() && (fi.newest.empty() || child_newest > fi.newest)) fi.newest = child_newest;
+    if (!child_oldest.empty() && (fi.oldest.empty() || child_oldest < fi.oldest)) fi.oldest = child_oldest;
     for (auto &[ft, path] : probes) fi.probe_files.push_back(path);
     return fi;
 }
@@ -1113,9 +1147,28 @@ int cmd_scan(int argc, wchar_t **argv) {
             seen_paths.insert(lower_w(path_str));
 
             FolderInfo info;
+            std::vector<StoppedDir> regen_rows, dot_rows;
+            bool track_regen = root.root_type == "home" && tname.rfind(L".", 0) != 0 &&
+                               !STANDARD_HOME.count(lower_w(tname)) && !is_rep;
+            bool track_dot = root.root_type == "home" && tname.rfind(L".", 0) == 0 &&
+                             !DOT_SKIP_ROOTS.count(lower_w(tname)) && !is_rep;
             if (!is_rep) {
                 auto t0 = std::chrono::steady_clock::now();
-                info = scan_folder(top);
+                if (track_regen) {
+                    info = scan_folder_ex(top, [](const std::wstring &, const wchar_t *name) {
+                        return REGENERABLE.count(lower_w(name)) > 0;
+                    }, &regen_rows, 0);
+                } else if (track_dot) {
+                    std::vector<std::wstring> dot_dirs;
+                    collect_dot_subdirs(top, dot_dirs);
+                    std::set<std::wstring> dot_low;
+                    for (auto &d : dot_dirs) dot_low.insert(lower_w(d));
+                    info = scan_folder_ex(top, [&](const std::wstring &low, const wchar_t *) {
+                        return dot_low.count(low) > 0;
+                    }, &dot_rows, 0);
+                } else {
+                    info = scan_folder(top);
+                }
                 if (opt.no_probe) info.probe_files.clear();
                 double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 logf("  %ls: %lld files, %.1f MB (%.1fs)", tname.c_str(), info.files, info.size / 1e6, sec);
@@ -1233,10 +1286,10 @@ int cmd_scan(int argc, wchar_t **argv) {
             // Home 프로젝트 하위 재생성 디렉터리
             if (root.root_type == "home" && tname.rfind(L".", 0) != 0 &&
                 !STANDARD_HOME.count(lower_w(tname)) && !is_rep) {
-                std::vector<std::pair<std::wstring, std::pair<std::wstring, std::string>>> subs;
-                find_regenerable(top, subs);
-                for (auto &[sub, rule] : subs) {
-                    FolderInfo si = scan_folder(sub);
+                for (auto &[sub, si] : regen_rows) {
+                    auto rit = REGENERABLE.find(lower_w(sub.substr(sub.find_last_of(L'\\') + 1)));
+                    if (rit == REGENERABLE.end()) continue;
+                    auto &rule = rit->second;
                     if (opt.no_probe) si.probe_files.clear();
                     if (si.size < 10 * 1024 * 1024) continue;
                     std::wstring spath = sub;
@@ -1269,10 +1322,7 @@ int cmd_scan(int argc, wchar_t **argv) {
 
             // Home dot 폴더 하위 디렉터리
             if (root.root_type == "home" && tname.rfind(L".", 0) == 0 && !DOT_SKIP_ROOTS.count(lower_w(tname)) && !is_rep) {
-                std::vector<std::wstring> subs;
-                collect_dot_subdirs(top, subs);
-                for (auto &sub : subs) {
-                    FolderInfo si = scan_folder(sub);
+                for (auto &[sub, si] : dot_rows) {
                     if (opt.no_probe) si.probe_files.clear();
                     if (si.size < 1024 * 1024) continue;
                     std::wstring spath = sub;

@@ -656,6 +656,37 @@ Json q_files(Sqlite &db, long long folder_id, const std::string &path, int limit
     }
 }
 
+// 일정 기간 이상 접근 흔적이 없는 파일 (track_files=1 스캔 결과)
+// 마지막 활동 = 프로그램 사용 기록 중 가장 최근 시각, 기록이 없으면 파일 수정 시각.
+Json q_stale_files(Sqlite &db, int days, double min_mb, int limit) {
+    if (days <= 0) days = 90;
+    try {
+        std::string sql =
+            "SELECT * FROM ("
+            " SELECT fi.id AS file_id, fi.path, fi.name, fi.size_bytes, fi.mtime, fi.is_present,"
+            " fi.first_seen_at, fi.last_seen_at AS scan_last_seen,"
+            " (SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id) AS last_used_at,"
+            " (SELECT sum(u.hits) FROM program_file_usage u WHERE u.file_id=fi.id) AS hits,"
+            " (SELECT group_concat(p.name, ', ') FROM program_file_usage u JOIN programs p ON p.id=u.program_id WHERE u.file_id=fi.id) AS used_by,"
+            " COALESCE((SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id), fi.mtime) AS last_activity_at"
+            " FROM files fi WHERE fi.is_present=1"
+            ") WHERE julianday(last_activity_at) < julianday('now', ?)";
+        if (min_mb > 0) sql += " AND size_bytes >= ?";
+        sql += " ORDER BY julianday(last_activity_at) ASC, size_bytes DESC LIMIT " +
+               std::to_string(limit > 0 ? limit : 100);
+        Stmt st(db, sql);
+        st.text(1, "-" + std::to_string(days) + " days");
+        if (min_mb > 0) st.i64(2, (long long)(min_mb * 1024 * 1024));
+        std::vector<Json> out;
+        while (st.step()) out.push_back(row_json(db, st));
+        return Json(out);
+    } catch (const std::exception &e) {
+        Json::Object o;
+        o["error"] = Json(std::string("files table not available (run scan with track_files=1): ") + e.what());
+        return Json(o);
+    }
+}
+
 Json q_usage(Sqlite &db, const std::string &sort, int limit, const std::string &program) {
     std::string order;
     if (sort == "last") order = "u.last_seen_at IS NULL, u.last_seen_at DESC, u.first_seen_at DESC";
@@ -705,6 +736,9 @@ Json query_tool(Sqlite &db, const std::string &name, const Json &args) {
     if (name == "folder_files")
         return q_files(db, args.get_int("folder_id", 0), args.get_str("path"), (int)args.get_int("limit", 100),
                        args.get_int("recursive", 0) != 0);
+    if (name == "stale_files")
+        return q_stale_files(db, (int)args.get_int("days", 90), (double)args.get_int("min_mb", 0),
+                             (int)args.get_int("limit", 100));
     if (name == "add_folder_note") {
         long long fid = args.get_int("folder_id", 0);
         std::string note = args.get_str("note");
@@ -752,7 +786,8 @@ int cmd_query(int argc, wchar_t **argv) {
                       L"  stats | lookup <text> | detail [--id N] [path] | largest [--limit N] [--root R]\n"
                       L"  unknown [--limit N] [--min-mb N] | stale [--limit N] | program <name>\n"
                       L"  search <query> | orphans [--min-mb N] | removed | history <text> | usage [--sort last|hits|first]\n"
-                      L"  files [--id N | path] [--limit N] [--recursive]   (track_files=1 스캔 결과)\n");
+                      L"  files [--id N | path] [--limit N] [--recursive]   (track_files=1 스캔 결과)\n"
+                      L"  stale-files [--days N] [--min-mb N] [--limit N]      (N일 이상 접근 없는 파일)\n");
         return 2;
     }
     std::wstring db_path = env_w(L"LOCALAPPDATA") + L"\\home-folders-db\\home_folders.db";
@@ -835,6 +870,10 @@ int cmd_query(int argc, wchar_t **argv) {
             result = q_files(db, _wtoi(find_opt(L"--id", L"0").c_str()),
                              utf8_from_w(cleaned.empty() ? L"" : cleaned[0]),
                              (int)_wtoi(find_opt(L"--limit", L"100").c_str()), has_opt(L"--recursive"));
+        } else if (sub == L"stale-files") {
+            result = q_stale_files(db, (int)_wtoi(find_opt(L"--days", L"90").c_str()),
+                                   _wtof(find_opt(L"--min-mb", L"0").c_str()),
+                                   (int)_wtoi(find_opt(L"--limit", L"100").c_str()));
         } else {
             logf("unknown query command");
             return 2;

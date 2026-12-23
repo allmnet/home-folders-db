@@ -214,7 +214,7 @@ public:
         std::string utf8 = utf8_from_w(path);
         int flags = SQLITE_OPEN_READWRITE_ | (read_only ? 0 : SQLITE_OPEN_CREATE_);
         if (open_v2(utf8.c_str(), &db, flags, nullptr) != SQLITE_OK_) return false;
-        if (busy_timeout) busy_timeout(db, 3000);
+        if (busy_timeout) busy_timeout(db, 8000);
         if (!read_only) run("PRAGMA journal_mode=WAL;");
         run("PRAGMA foreign_keys=ON;");
         return true;

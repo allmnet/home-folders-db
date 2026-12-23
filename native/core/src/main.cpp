@@ -143,6 +143,7 @@ struct Sqlite {
     int (*bind_text)(sqlite3_stmt *, int, const char *, int, sqlite_destructor) = nullptr;
     int (*bind_int64)(sqlite3_stmt *, int, long long) = nullptr;
     int (*step)(sqlite3_stmt *) = nullptr;
+    int (*reset)(sqlite3_stmt *) = nullptr;
     int (*finalize)(sqlite3_stmt *) = nullptr;
     int (*exec)(sqlite3 *, const char *, int (*)(void *, int, char **, char **), void *, char **) = nullptr;
     const char *(*errmsg)(sqlite3 *) = nullptr;
@@ -181,6 +182,7 @@ struct Sqlite {
         bind_text = load<decltype(bind_text)>("sqlite3_bind_text");
         bind_int64 = load<decltype(bind_int64)>("sqlite3_bind_int64");
         step = load<decltype(step)>("sqlite3_step");
+        reset = load<decltype(reset)>("sqlite3_reset");
         finalize = load<decltype(finalize)>("sqlite3_finalize");
         exec = load<decltype(exec)>("sqlite3_exec");
         errmsg = load<decltype(errmsg)>("sqlite3_errmsg");
@@ -191,7 +193,7 @@ struct Sqlite {
         if (!open_v2 || !prepare_v2 || !step || !finalize || !column_int64 || !column_text) return false;
         std::string utf8 = to_utf8(path);
         if (open_v2(utf8.c_str(), &db, SQLITE_OPEN_READWRITE_ | SQLITE_OPEN_CREATE_, nullptr) != SQLITE_OK_) return false;
-        if (busy_timeout) busy_timeout(db, 3000);
+        if (busy_timeout) busy_timeout(db, 8000);
         run("PRAGMA journal_mode=WAL;");
         return true;
     }
@@ -395,6 +397,14 @@ struct FolderRow {
 class UsageCollector {
 public:
     UsageCollector(Sqlite &db, const Options &opt) : db_(db), opt_(opt) {}
+    ~UsageCollector() { finalize_cache(); }
+
+    // 캐시한 prepared statement 를 모두 해제한다 (db.close 전에 호출)
+    void finalize_cache() {
+        for (auto &[sql, st] : stmt_cache_)
+            if (st) db_.finalize(st);
+        stmt_cache_.clear();
+    }
 
     bool init() {
         if (!db_.run(
@@ -434,6 +444,8 @@ public:
         }
         std::sort(folders_.begin(), folders_.end(),
                   [](const FolderRow &a, const FolderRow &b) { return a.path_low.size() > b.path_low.size(); });
+        folder_index_.clear();
+        for (size_t i = 0; i < folders_.size(); ++i) folder_index_.emplace(folders_[i].path_low, i);
         last_folder_reload_ = std::chrono::steady_clock::now();
         if (g_verbose) {
             size_t zero = 0;
@@ -443,16 +455,19 @@ public:
         }
     }
 
-    // 변경된 파일 -> 가장 긴 접두 폴더
+    // 변경된 파일 -> 가장 긴 접두 폴더 (경로에서 위로 올라가며 exact-map 조회: O(깊이))
     const FolderRow *match_folder(const std::wstring &file_low) {
         auto now = std::chrono::steady_clock::now();
         if (folders_.empty() || now - last_folder_reload_ > std::chrono::minutes(10)) reload_folders();
-        for (auto &f : folders_) {
-            const auto &p = f.path_low;
-            if (p.empty() || file_low.size() < p.size()) continue;
-            if (file_low.compare(0, p.size(), p) == 0 &&
-                (file_low.size() == p.size() || file_low[p.size()] == L'\\' || file_low[p.size()] == L'/'))
-                return &f;
+        if (folder_index_.empty()) return nullptr;
+        std::wstring p = file_low;
+        while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+        while (!p.empty()) {
+            auto it = folder_index_.find(p);
+            if (it != folder_index_.end()) return &folders_[it->second];
+            size_t slash = p.find_last_of(L"\\/");
+            if (slash == std::wstring::npos) break;
+            p.resize(slash);
         }
         return nullptr;
     }
@@ -506,6 +521,7 @@ public:
             }
         }
         if (g_verbose) logf("[read] %zu observed, %zu folder(s), %zu file(s) recorded", batch.size(), recorded, files_recorded);
+        maybe_checkpoint();
     }
 
     void request_scan(const std::string &kind, const std::string &note) {
@@ -601,28 +617,47 @@ public:
         }
         if (g_verbose) logf("[use] %zu folder(s), %zu folder record(s), %zu file record(s)", folder_programs.size(),
                             recorded, files_recorded);
+        maybe_checkpoint();
     }
 
 private:
+    // SQL 문자열별 prepared statement 캐시 (이벤트마다 prepare/finalize 하지 않는다)
+    sqlite3_stmt *cached(const std::string &sql) {
+        auto it = stmt_cache_.find(sql);
+        if (it != stmt_cache_.end()) {
+            db_.reset(it->second);
+            return it->second;
+        }
+        sqlite3_stmt *st = nullptr;
+        if (db_.prepare_v2(db_.db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK_) return nullptr;
+        stmt_cache_.emplace(sql, st);
+        return st;
+    }
+
+    // WAL 이 무한히 커지지 않도록 주기적으로 PASSIVE checkpoint (쓰기를 막지 않음)
+    void maybe_checkpoint() {
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_checkpoint_ < std::chrono::minutes(5)) return;
+        last_checkpoint_ = now;
+        db_.run("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+
     long long ensure_program(const std::wstring &exe_name, const std::string &ts) {
         std::string name = Sqlite::to_utf8(exe_name);
         auto it = program_ids_.find(name);
         if (it != program_ids_.end()) return it->second;
         long long id = -1;
-        sqlite3_stmt *st = nullptr;
-        if (db_.prepare_v2(db_.db, "SELECT id FROM programs WHERE name=? ORDER BY id LIMIT 1", -1, &st, nullptr) == SQLITE_OK_) {
+        sqlite3_stmt *st = cached("SELECT id FROM programs WHERE name=? ORDER BY id LIMIT 1");
+        if (st) {
             db_.bind_text(st, 1, name.c_str(), (int)name.size(), SQLITE_TRANSIENT_);
             if (db_.step(st) == SQLITE_ROW_) id = db_.column_int64(st, 0);
-            db_.finalize(st);
         }
         if (id < 0 &&
-            db_.prepare_v2(db_.db, "INSERT INTO programs(name,source,first_seen_at,last_seen_at) VALUES(?, 'process_path', ?, ?)",
-                           -1, &st, nullptr) == SQLITE_OK_) {
+            (st = cached("INSERT INTO programs(name,source,first_seen_at,last_seen_at) VALUES(?, 'process_path', ?, ?)"))) {
             db_.bind_text(st, 1, name.c_str(), (int)name.size(), SQLITE_TRANSIENT_);
             db_.bind_text(st, 2, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
             db_.bind_text(st, 3, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
             if (db_.step(st) == SQLITE_DONE_) id = db_.last_insert_rowid(db_.db);
-            db_.finalize(st);
         }
         if (id > 0) program_ids_[name] = id;
         return id;
@@ -630,6 +665,11 @@ private:
 
     // 파일 추적(opt-in): subtree 아래 실제 존재하는 파일만 files 행을 보장하고 id를 돌려준다.
     long long ensure_file(const std::wstring &file, long long folder_id, const std::string &ts) {
+        std::wstring key = lower_w(file);
+        auto it = file_ids_.find(key);
+        // 캐시 hit: 파일시스템/DB 접근 없이 바로 사용 기록으로 넘어간다
+        // (크기·mtime·is_present 는 다음 스캔이 갱신)
+        if (it != file_ids_.end() && it->second > 0) return it->second;
         WIN32_FILE_ATTRIBUTE_DATA fad{};
         if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fad)) return -1;
         if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return -1;
@@ -637,23 +677,16 @@ private:
         std::string mtime = filetime_to_iso(fad.ftLastWriteTime);
         std::string path_u8 = Sqlite::to_utf8(file);
         std::string name_u8 = Sqlite::to_utf8(basename_of(file));
-        std::wstring key = lower_w(file);
-        auto it = file_ids_.find(key);
-        long long id = it != file_ids_.end() ? it->second : -1;
-        if (id < 0) {
-            sqlite3_stmt *st = nullptr;
-            if (db_.prepare_v2(db_.db, "SELECT id FROM files WHERE path=? COLLATE NOCASE", -1, &st, nullptr) == SQLITE_OK_) {
-                db_.bind_text(st, 1, path_u8.c_str(), (int)path_u8.size(), SQLITE_TRANSIENT_);
-                if (db_.step(st) == SQLITE_ROW_) id = db_.column_int64(st, 0);
-                db_.finalize(st);
-            }
+        long long id = -1;
+        sqlite3_stmt *st = cached("SELECT id FROM files WHERE path=? COLLATE NOCASE");
+        if (st) {
+            db_.bind_text(st, 1, path_u8.c_str(), (int)path_u8.size(), SQLITE_TRANSIENT_);
+            if (db_.step(st) == SQLITE_ROW_) id = db_.column_int64(st, 0);
         }
         if (id > 0) {
-            sqlite3_stmt *st = nullptr;
-            if (db_.prepare_v2(db_.db,
-                               "UPDATE files SET folder_id=?, name=?, size_bytes=?, mtime=?, is_present=1, last_seen_at=?"
-                               " WHERE id=?",
-                               -1, &st, nullptr) == SQLITE_OK_) {
+            st = cached("UPDATE files SET folder_id=?, name=?, size_bytes=?, mtime=?, is_present=1, last_seen_at=?"
+                        " WHERE id=?");
+            if (st) {
                 db_.bind_int64(st, 1, folder_id);
                 db_.bind_text(st, 2, name_u8.c_str(), (int)name_u8.size(), SQLITE_TRANSIENT_);
                 db_.bind_int64(st, 3, size);
@@ -661,14 +694,11 @@ private:
                 db_.bind_text(st, 5, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
                 db_.bind_int64(st, 6, id);
                 db_.step(st);
-                db_.finalize(st);
             }
         } else {
-            sqlite3_stmt *st = nullptr;
-            if (db_.prepare_v2(db_.db,
-                               "INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at)"
-                               " VALUES(?,?,?,?,?,1,?,?)",
-                               -1, &st, nullptr) == SQLITE_OK_) {
+            st = cached("INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at)"
+                        " VALUES(?,?,?,?,?,1,?,?)");
+            if (st) {
                 db_.bind_int64(st, 1, folder_id);
                 db_.bind_text(st, 2, path_u8.c_str(), (int)path_u8.size(), SQLITE_TRANSIENT_);
                 db_.bind_text(st, 3, name_u8.c_str(), (int)name_u8.size(), SQLITE_TRANSIENT_);
@@ -677,7 +707,6 @@ private:
                 db_.bind_text(st, 6, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
                 db_.bind_text(st, 7, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
                 if (db_.step(st) == SQLITE_DONE_) id = db_.last_insert_rowid(db_.db);
-                db_.finalize(st);
             }
         }
         if (id > 0) {
@@ -688,34 +717,31 @@ private:
     }
 
     bool record_file_usage(long long program_id, long long file_id, const std::string &ts) {
-        sqlite3_stmt *st = nullptr;
         const char *sql = opt_.usage_detail
             ? "INSERT INTO program_file_usage(program_id,file_id,first_seen_at,last_seen_at,hits)"
               " VALUES(?,?,?,?,1) ON CONFLICT(program_id,file_id)"
               " DO UPDATE SET last_seen_at=excluded.last_seen_at, hits=hits+1"
             : "INSERT INTO program_file_usage(program_id,file_id,first_seen_at) VALUES(?,?,?)"
               " ON CONFLICT(program_id,file_id) DO NOTHING";
-        if (db_.prepare_v2(db_.db, sql, -1, &st, nullptr) != SQLITE_OK_) return false;
+        sqlite3_stmt *st = cached(sql);
+        if (!st) return false;
         db_.bind_int64(st, 1, program_id);
         db_.bind_int64(st, 2, file_id);
         db_.bind_text(st, 3, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
         if (opt_.usage_detail) db_.bind_text(st, 4, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
-        int src = db_.step(st);
-        db_.finalize(st);
-        return src == SQLITE_DONE_;
+        return db_.step(st) == SQLITE_DONE_;
     }
 
     bool record_usage(long long program_id, long long folder_id, const std::string &ts) {
-        sqlite3_stmt *st = nullptr;
         const char *sql = opt_.usage_detail
             ? "INSERT INTO program_folder_usage(program_id,folder_id,first_seen_at,last_seen_at,hits)"
               " VALUES(?,?,?,?,1) ON CONFLICT(program_id,folder_id)"
               " DO UPDATE SET last_seen_at=excluded.last_seen_at, hits=hits+1"
             : "INSERT INTO program_folder_usage(program_id,folder_id,first_seen_at) VALUES(?,?,?)"
               " ON CONFLICT(program_id,folder_id) DO NOTHING";
-        int rc = db_.prepare_v2(db_.db, sql, -1, &st, nullptr);
-        if (rc != SQLITE_OK_) {
-            if (g_verbose) logf("[usage] prepare rc=%d err=%s", rc, db_.errmsg ? db_.errmsg(db_.db) : "?");
+        sqlite3_stmt *st = cached(sql);
+        if (!st) {
+            if (g_verbose) logf("[usage] prepare failed: %s", db_.errmsg ? db_.errmsg(db_.db) : "?");
             return false;
         }
         db_.bind_int64(st, 1, program_id);
@@ -725,7 +751,6 @@ private:
         int src = db_.step(st);
         if (src != SQLITE_DONE_ && g_verbose)
             logf("[usage] step rc=%d err=%s (pid=%lld fid=%lld)", src, db_.errmsg ? db_.errmsg(db_.db) : "?", program_id, folder_id);
-        db_.finalize(st);
         return src == SQLITE_DONE_;
     }
 
@@ -737,12 +762,15 @@ private:
     Sqlite &db_;
     const Options &opt_;
     std::vector<FolderRow> folders_;
+    std::unordered_map<std::wstring, size_t> folder_index_;
     std::wstring self_db_low_;
     std::vector<std::wstring> excludes_low_;
     std::mutex reads_mutex_;
     std::set<std::pair<std::wstring, std::wstring>> pending_reads_;
     std::chrono::steady_clock::time_point last_folder_reload_{};
+    std::chrono::steady_clock::time_point last_checkpoint_{};
     std::unordered_map<std::string, long long> program_ids_;
+    std::unordered_map<std::string, sqlite3_stmt *> stmt_cache_;
     bool file_tracking_ = false;
     std::vector<std::wstring> subtree_roots_low_;
     std::unordered_map<std::wstring, long long> file_ids_;
@@ -1499,6 +1527,7 @@ static int collector_main(int argc, wchar_t **argv) {
     }
     int rc = watch_all(collector, opt, etw_on);
     etw.stop();
+    collector.finalize_cache();
     if (db.close) db.close(db.db);
     logf("stopped (rc=%d)", rc);
     return rc;

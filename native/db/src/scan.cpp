@@ -641,10 +641,26 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
         }
     }
     if (opt.track_files) {
-        // 이번 스캔에서 보지 못한 파일은 사라진 것으로 표시 (기록/사용 통계는 보존)
-        Stmt up(db, "UPDATE files SET is_present=0 WHERE is_present=1 AND (scan_run_id IS NULL OR scan_run_id<>?)");
-        up.i64(1, run_id);
-        up.done();
+        // 이번 스캔에서 실제로 훑은 디렉터리 아래 파일만 '사라짐'으로 표시한다.
+        // subtree 루트가 권한/일시 오류로 건너뛰어졌다면 그 안의 파일 기록을 지우지 않는다.
+        std::vector<std::pair<long long, std::wstring>> missing;
+        {
+            Stmt st(db, "SELECT id, path FROM files WHERE is_present=1 AND (scan_run_id IS NULL OR scan_run_id<>?)");
+            st.i64(1, run_id);
+            while (st.step()) missing.push_back({st.col_i64(0), lower_w(w_from_utf8(st.col_text(1)))});
+        }
+        long long marked = 0;
+        for (auto &[id, low] : missing) {
+            size_t slash = low.find_last_of(L'\\');
+            if (slash == std::wstring::npos || !seen_paths.count(low.substr(0, slash))) continue;
+            Stmt up(db, "UPDATE files SET is_present=0 WHERE id=?");
+            up.i64(1, id);
+            up.done();
+            ++marked;
+        }
+        if (!missing.empty())
+            logf("[subtree] missing files marked=%lld kept=%lld (unscanned dirs)",
+                 marked, (long long)missing.size() - marked);
     }
     if (tx) db.run("COMMIT;");
     logf("[subtree] folders=%lld files=%lld track_files=%s", folders_written, files_written,
@@ -1181,6 +1197,18 @@ int cmd_scan(int argc, wchar_t **argv) {
         up.done();
     }
     long long linked = scalar_i64(db, "SELECT count(DISTINCT folder_id) FROM folder_programs");
+
+    // 보존 정책: DB 무한 성장 방지 - 사라진 파일 기록은 90일, 스캔 스냅샷은 최근 30회만 유지
+    {
+        db.run("DELETE FROM program_file_usage WHERE file_id IN (SELECT id FROM files WHERE is_present=0"
+               " AND julianday(COALESCE(last_seen_at, first_seen_at)) < julianday('now','-90 days'))");
+        db.run("DELETE FROM files WHERE is_present=0"
+               " AND julianday(COALESCE(last_seen_at, first_seen_at)) < julianday('now','-90 days')");
+        for (const char *t : {"program_seen_runs", "folder_seen_runs", "folder_program_seen_runs"})
+            db.run(std::string("DELETE FROM ") + t +
+                   " WHERE scan_run_id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
+        db.run("DELETE FROM scan_runs WHERE id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
+    }
     logf("[done] folders=%lld linked=%lld unknown=%lld", fcount, linked, fcount - linked);
     return 0;
 }

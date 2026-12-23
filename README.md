@@ -73,7 +73,7 @@ OpenCode (`opencode.json`) 예시:
 도구: `db_stats`, `lookup_folder`, `folder_detail`, `largest_folders`,
 `unknown_folders`, `stale_candidates`, `orphan_candidates`, `removed_programs`,
 `program_folders`, `search_folders`, `add_folder_note`(쓰기), `set_cleanup_action`(쓰기).
-C++ `home-db mcp` 는 추가로 `usage_report`, `folder_files`(opt-in 파일 추적 결과)를 제공한다.
+C++ `home-db mcp` 는 추가로 `usage_report`, `folder_files`, `stale_files`(N일 이상 접근 없는 파일)를 제공한다.
 
 프로토콜 테스트: `python test_mcp.py`
 
@@ -180,6 +180,7 @@ set HOME_DB=native\db\build\Release\home-db.exe
 %HOME_DB% query lookup Chrome --db data\home_folders.db
 %HOME_DB% query orphans --db data\home_folders.db
 %HOME_DB% query files --db data\home_folders.db "%LOCALAPPDATA%\copilot" --recursive --limit 20
+%HOME_DB% query stale-files --db data\home_folders.db --days 90 --min-mb 1
 %HOME_DB% mcp --db data\home_folders.db                   # MCP stdio 서버
 ```
 
@@ -191,7 +192,7 @@ Python 도구(`scan.py`, `query.py`, `mcp_server.py`)와 같은 DB·같은 결�
 | 경로 | 스택 | 역할 |
 |---|---|---|
 | `native/core` | C++ (Win32, 의존성 없음) | 상주 수집기 `home-usage.exe`: ReadDirectoryChangesW 이벤트 구동, Restart Manager 귀속, **ETW Kernel-File 읽기 추적**(관리자/서비스에서만, `--no-etw` 로 끔), IDLE 우선순위+EcoQoS, winsqlite3.dll 사용 |
-| `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세(하위 폴더 트리 펼침/접기), 휴지통 보내기, 트레이 아이콘(`--tray`), 설정 패널(예외 경로·서비스·트레이 자동 실행·subtree/개별 파일 추적)·UI 자동 시작 설정. 앱 아이콘 `app.ico`(파일 돋보기)를 exe/창/트레이에 공통 사용 |
+| `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세(하위 폴더 트리 펼침/접기), 휴지통 보내기, 트레이 아이콘(`--tray`), 설정 패널(예외 경로·서비스·트레이 자동 실행·subtree/개별 파일 추적)·UI 자동 시작 설정, "오래된 파일" 창(파일 추적 결과에서 N일 이상 접근 없는 파일 목록). 앱 아이콘 `app.ico`(파일 돋보기)를 exe/창/트레이에 공통 사용 |
 
 빌드:
 
@@ -226,6 +227,7 @@ exclude=C:\Windows\Temp
   `home-cleanup-ui.exe --set-ui-autostart on` 으로 `HKCU\...\Run\HomeCleanupUi` 에
   `"home-cleanup-ui.exe" --tray` 를 등록한다(끄기는 `off`).
 - 수집기는 이벤트 버퍼가 넘치면 `scan_requests` 테이블에 재스캔 요청을 남긴다.
+- 전체 스캔은 마지막에 보존 정책을 적용한다: 사라진 파일 기록(`is_present=0`)은 90일, 스캔 스냅샷(`scan_runs` 와 `*_seen_runs`)은 최근 30회만 유지한다.
 
 ### 실행 형태: 수집기는 서비스, 트레이는 UI 자동 시작
 

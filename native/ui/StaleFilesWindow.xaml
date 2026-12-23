@@ -1,0 +1,38 @@
+<Window x:Class="HomeCleanupUi.StaleFilesWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="오래된 파일" Height="560" Width="1080" MinHeight="380" MinWidth="780" Icon="app.ico">
+    <Grid Margin="10">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Orientation="Horizontal" Grid.Row="0" Margin="0,0,0,8">
+            <TextBlock Text="기간" VerticalAlignment="Center"/>
+            <TextBox x:Name="TbDays" Text="90" Width="52" Margin="6,0,4,0" VerticalContentAlignment="Center"/>
+            <TextBlock Text="일 이상 접근 없는 파일" VerticalAlignment="Center"/>
+            <TextBlock Text="최소 크기" VerticalAlignment="Center" Margin="16,0,0,0"/>
+            <TextBox x:Name="TbMinMb" Text="0" Width="52" Margin="6,0,4,0" VerticalContentAlignment="Center"/>
+            <TextBlock Text="MB" VerticalAlignment="Center"/>
+            <Button Content="조회" Width="70" Margin="12,0,0,0" Click="Refresh_Click"/>
+            <TextBlock x:Name="TbInfo" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#555"/>
+        </StackPanel>
+
+        <DataGrid x:Name="Grid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True"
+                  SelectionMode="Extended" CanUserSortColumns="True" MouseDoubleClick="Grid_MouseDoubleClick">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="경로" Binding="{Binding Path}" Width="*"/>
+                <DataGridTextColumn Header="크기" Binding="{Binding Size}" Width="90"/>
+                <DataGridTextColumn Header="마지막 활동" Binding="{Binding LastActivity}" Width="150"/>
+                <DataGridTextColumn Header="수정 시각" Binding="{Binding Mtime}" Width="150"/>
+                <DataGridTextColumn Header="사용 프로그램" Binding="{Binding UsedBy}" Width="160"/>
+                <DataGridTextColumn Header="HIT" Binding="{Binding Hits}" Width="60"/>
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <TextBlock Grid.Row="2" Margin="0,8,0,0" Foreground="#777" TextWrapping="Wrap"
+                   Text="마지막 활동 = 프로그램 사용 기록 중 가장 최근 시각, 기록이 없으면 파일 수정 시각. 개별 파일 추적(track_files)이 켜져 있어야 목록이 채워집니다. 더블클릭하면 탐색기에서 파일을 선택해 엽니다."/>
+    </Grid>
+</Window>

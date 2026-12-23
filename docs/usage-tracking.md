@@ -161,3 +161,8 @@ UI 에서 부모-자식 트리로 들여쓰기·펼침/접기가 되고, 루트 
   `1` 이면 마지막 사용 시각과 HIT 수를 갱신한다.
 - 조회: `home-db query files --id <folder_id> | <path> [--recursive] [--limit N]`,
   MCP `folder_files`, UI 상세 패널(선택 폴더의 파일 수·용량·사용 기록 요약).
+- 오래된 파일: `home-db query stale-files --days 90 [--min-mb N] [--limit N]`, MCP `stale_files`,
+  UI "오래된 파일" 창. 마지막 활동 = 프로그램 사용 기록 중 최근 시각, 기록이 없으면 수정 시각.
+- 재스캔 시 파일이 사라졌다는 표시(`is_present=0`)는 이번 스캔에서 실제로 훑은 디렉터리에만 적용한다
+  (권한·일시 오류로 subtree 를 건너뛴 경우 기록 보존). 보존 정책으로 사라진 파일 90일,
+  스캔 스냅샷 최근 30회만 유지한다.

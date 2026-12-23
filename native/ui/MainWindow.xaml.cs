@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 
 namespace HomeCleanupUi;
 
@@ -160,6 +161,7 @@ public partial class MainWindow : Window
     private List<FolderItem> _all = new();
     private readonly List<FolderItem> _roots = new();
     private readonly Dictionary<string, bool> _expandState = new(StringComparer.OrdinalIgnoreCase); // 사용자가 펼침/접기 한 상태
+    private readonly DispatcherTimer _searchDebounce = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private long _totalDedupBytes; // 전체 합계(부모 안에 포함된 자식 폴더 크기는 제외)
     private string _dbPath = "";
     private bool _ready; // XAML 초기화 중 이벤트가 먼저 오는 것을 막는다
@@ -182,6 +184,7 @@ public partial class MainWindow : Window
         CbOrphanOnly.IsChecked = cfg.FilterOrphanOnly;
         CbExcludeInUse.IsChecked = cfg.FilterExcludeInUse;
         TbSearch.Text = cfg.FilterSearch;
+        _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); ApplyFilters(); };
         Grid.ItemsSource = _view;
         _ready = true;
         LoadData();
@@ -609,14 +612,19 @@ public partial class MainWindow : Window
 
         BuildTree();
 
-        // 폴더 행에는 부모와 그 안의 하위 폴더가 둘 다 들어 있다 (예: .android 와 .android\avd,
-        // 그리고 추적 subtree 의 모든 하위 폴더). 전체 합계는 최상위 행만 더해 중복을 없앤다.
+        // 전체 합계는 최상위 행만 더해 중복을 없앤다 (경로 길이순 + 부모 경로 해시 조회)
         long dedup = 0;
-        var tops = new List<string>();
+        var tops = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var it in _all.OrderBy(i => i.Path.Length))
         {
-            string p = it.Path.TrimEnd('\\') + "\\";
-            if (tops.Any(t => p.StartsWith(t, StringComparison.OrdinalIgnoreCase))) continue;
+            string p = it.Path.TrimEnd('\\');
+            if (tops.Contains(p)) continue;
+            bool covered = false;
+            for (int idx = p.LastIndexOf('\\'); idx > 0; idx = p.LastIndexOf('\\', idx - 1))
+            {
+                if (tops.Contains(p.Substring(0, idx))) { covered = true; break; }
+            }
+            if (covered) continue;
             tops.Add(p);
             dedup += it.SizeBytes;
         }
@@ -745,6 +753,14 @@ public partial class MainWindow : Window
 
     private void Filter_Changed(object sender, RoutedEventArgs e) => ApplyFilters();
 
+    // 검색어는 입력이 멈춘 뒤 한 번만 필터에 반영한다 (타이핑마다 트리 전체 재계산 방지)
+    private void Search_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!_ready) return;
+        _searchDebounce.Stop();
+        _searchDebounce.Start();
+    }
+
     private void SetExpanded(FolderItem it, bool expanded)
     {
         _expandState[it.Path] = expanded;
@@ -794,6 +810,10 @@ public partial class MainWindow : Window
         _dbPath = File.Exists(cfg.DbPath) ? cfg.DbPath : FindDb();
         LoadData();
     }
+
+    // 오래된 파일 목록 창 (개별 파일 추적 결과에서 N일 이상 접근 없는 파일)
+    private void OpenStaleFiles_Click(object sender, RoutedEventArgs e) =>
+        new StaleFilesWindow(_dbPath) { Owner = this }.Show();
 
     private void Grid_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {

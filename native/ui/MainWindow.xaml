@@ -29,6 +29,7 @@
         <!-- DB 경로는 자동으로 찾으므로 화면에 노출하지 않는다 -->
         <DockPanel Grid.Row="0" Margin="0,0,0,2">
             <Button DockPanel.Dock="Right" Content="새로고침" Width="90" Click="Refresh_Click"/>
+            <Button DockPanel.Dock="Right" Content="오래된 파일" Width="96" Margin="0,0,6,0" Click="OpenStaleFiles_Click"/>
             <Button DockPanel.Dock="Right" Content="모두 접기" Width="80" Margin="0,0,6,0" Click="CollapseAll_Click"/>
             <Button DockPanel.Dock="Right" Content="모두 펼치기" Width="90" Margin="0,0,6,0" Click="ExpandAll_Click"/>
             <TextBlock DockPanel.Dock="Left" Text="하위 폴더는 ▸/▾ 로 펼치고 접습니다 (추적 subtree 포함)" VerticalAlignment="Center" Foreground="#777" FontSize="12"/>
@@ -54,7 +55,7 @@
             </StackPanel>
             <StackPanel Orientation="Horizontal" Margin="0,0,8,8">
                 <TextBlock Text="검색" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                <TextBox x:Name="TbSearch" Width="240" VerticalContentAlignment="Center" TextChanged="Filter_Changed"/>
+                <TextBox x:Name="TbSearch" Width="240" VerticalContentAlignment="Center" TextChanged="Search_TextChanged"/>
             </StackPanel>
             <Button Content="설정" Width="64" Height="28" Margin="0,0,0,8" Click="ToggleSettings_Click"/>
         </WrapPanel>

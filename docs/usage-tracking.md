@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS program_folder_usage (
     PRIMARY KEY (program_id, folder_id)
 );
 
--- 기본 (scan.py):           ON CONFLICT(program_id, folder_id) DO NOTHING;
+-- 기본 (home-db scan):           ON CONFLICT(program_id, folder_id) DO NOTHING;
 -- 옵션 (--usage-detail):     ON CONFLICT(program_id, folder_id)
 --   DO UPDATE SET last_seen_at=excluded.last_seen_at, hits=hits+1;
 ```
@@ -35,10 +35,10 @@ CREATE TABLE IF NOT EXISTS program_folder_usage (
 조회:
 
 ```powershell
-python query.py usage                      # 기본: 최초 관찰
-python query.py usage --sort last           # 마지막 사용 시각 순
-python query.py usage --sort hits           # HIT 많은 순
-python query.py usage --program Python
+home-db query usage                        # 기본: 최초 관찰
+home-db query usage --sort last             # 마지막 사용 시각 순
+home-db query usage --sort hits             # HIT 많은 순
+home-db query usage --program Python
 ```
 
 파생 뷰 (`v_folder_last_used`): 폴더별 `first_used_at`, `last_used_at`, `hits` 요약.
@@ -52,7 +52,7 @@ python query.py usage --program Python
 | 자체 minifilter 드라이버 | O | 직접 제작 | 서명/테스트서명, BSOD 리스크 | 최고 | 매우 높음 |
 | USN Journal | X (변경만) | 불필요 | 관리자(볼륨 핸들) | 변경 사실은 완전 | 낮음 |
 | 파일 감사(SACL) | O | 불필요 | 관리자, auditpol+SACL | 높음 | 높음(로그 폭증) |
-| psutil 폴링(open_files) | O | 불필요 | 없음 | 낮음 (짧은 IO 누락) | 낮음 |
+| 열린 핸들 폴링 (초기 구현) | O | 불필요 | 없음 | 낮음 (짧은 IO 누락) | 낮음 |
 
 결론: 자체 드라이버는 지양한다. 커널 소스가 꼭 필요하다면 이미 검증된
 ETW 또는 Sysmon을 쓰고 소비·집계만 우리 코드로 한다. 다만 정리 판정 목적에는
@@ -67,7 +67,7 @@ ETW 또는 Sysmon을 쓰고 소비·집계만 우리 코드로 한다. 다만 �
    `ReadDirectoryChangesW`(watchdog 라이브러리)로 `%USERPROFILE%` 하위 변경 이벤트만 받는다.
    폴링이 아니라 커널이 알려주는 방식이라 거의 비용이 없고, 민감 경로·자체 DB 경로는 제외.
 2. **귀속 (변경이 있을 때만)**
-   이벤트가 온 폴더 근처에서 `psutil.Process.open_files()`로 열린 핸들을 조회해
+   이벤트가 온 폴더의 최근 파일을 Restart Manager 로 조회해
    어떤 프로세스가 그 폴더를 쥐고 있는지 확인한다 (수 초 내 캐시 사용).
 3. **저장**
    메모리 dict에 모아 N초마다 `program_folder_usage` UPSERT (쌍당 한 행, first/last만).
@@ -109,19 +109,19 @@ ETW 또는 Sysmon을 쓰고 소비·집계만 우리 코드로 한다. 다만 �
 
 | 방식 | 관리자 | 드라이버 | 구현 난이도 | 유휴 비용 | 정확도 |
 |---|---|---|---|---|---|
-| **home-usage (RDCW + 핸들 조회)** | 불필요 | 불필요 | 낮음 | ~0 | 중상 |
+| **home-usage (RDCW + Restart Manager 귀속)** | 불필요 | 불필요 | 낮음 | ~0 | 중상 |
 | USN Journal 폴링 | 필요 | 불필요 | 낮음 | ~0 | 변경은 완전, 귀속 없음 |
 | ETW Kernel-File 직접 소비 | 필요 | 불필요 | 높음 | 낮음 | 높음 |
 | Sysmon | 필요 | 포함 | 낮음(설정만) | 낮음~중 | 높음 |
 
 ## 권장 단계
 
-1. **1단계 (이미 구현됨, 관리자 불필요)**: 스캔 시점에 열린 핸들 스냅샷
-   (`psutil.open_files`)으로 폴더별 `in_use_now`/`in_use_by`를 기록하고,
+1. **1단계 (이미 구현됨, 관리자 불필요)**: 스캔 시점에 폴더별 최근 파일을
+   Restart Manager 로 조회해 `in_use_now`/`in_use_by`를 기록하고,
    사용 중인 폴더는 프로그램별로 `program_folder_usage`에 관찰을 남긴다.
    `in_use_now=1` 폴더는 삭제 후보에서 자동 제외된다.
-2. **2단계 (옵션)**: `scan.py --usage-detail`로 마지막 사용 시각·HIT 수까지 기록.
-   상주 수집기가 필요하면 `home-usage`(RDCW + 핸들 조회)를 추가한다.
+2. **2단계 (옵션)**: `home-db scan --usage-detail`로 마지막 사용 시각·HIT 수까지 기록.
+   상주 수집기가 필요하면 `home-usage`를 추가한다.
 3. **3단계 (필요 시)**: ETW Kernel-File 또는 Sysmon으로 정밀 이벤트 수집.
    - 프로그램 없음 + 미사용(180일) → `orphan_high` 승격
    - 최근 사용 → 무조건 `keep`
@@ -136,7 +136,7 @@ ETW 또는 Sysmon을 쓰고 소비·집계만 우리 코드로 한다. 다만 �
 - 이벤트가 많은 루트(C:\ 전체 등)는 `--exclude` 로 Windows·Program Files·임시 경로를 걸러야
   Restart Manager 호출이 늘지 않는다.
 - 귀속 대상 폴더는 `folders` 테이블에 있어야 한다. 다른 드라이브를 추적하려면
-  `scan.py` 를 그 경로에 대해서도 돌려 폴더 행을 만들어 두면 된다.
+  `home-db scan` 을 그 경로에 대해서도 돌려 폴더 행을 만들어 두면 된다.
 
 ## 최소 리소스 설정
 

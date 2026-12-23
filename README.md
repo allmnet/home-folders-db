@@ -21,15 +21,14 @@ AppData에는 설치한 프로그램 수만큼 이름만 봐서는 정체를 알
 - 레지스트리 Uninstall 키의 `InstallLocation` 과 폴더 경로의 포함 관계
 - 폴더 안 `.exe`의 PE 버전 정보 (`ProductName`, `CompanyName`)
 - 스캔 시점에 실행 중이던 프로세스의 exe 경로
-- 사람이/AI가 조사해서 쌓는 큐레이션 매핑 (`known_mappings.py`)
+- 사람이/AI가 조사해서 쌓는 큐레이션 매핑 (`known_mappings.json`)
 
 모든 연결에는 `confidence`(0–100)와 `evidence`(근거 문자열)가 붙는다.
 
 ## Quick start
 
-정본(canonical) 구현은 C++ `home-db`다 (의존성 없음, `winsqlite3.dll` 사용).
-Python 도구는 레거시로 남겨 두며, orphan 판정은 parity 테스트로 두 구현이 같은 결과를 내는지 고정한다.
 요구 사항: Windows, Visual Studio 2022 이상(또는 Build Tools)의 C++ 도구.
+DB/MCP 도구는 C++ `home-db` 하나로 동작한다 (의존성 없음, `winsqlite3.dll` 사용).
 
 ```powershell
 git clone https://github.com/<you>/home-folders-db.git
@@ -59,34 +58,9 @@ set HOME_DB=native\db\build\Release\home-db.exe
 %HOME_DB% query stale-files --db data\home_folders.db --days 90 --min-mb 1
 ```
 
-### 레거시 Python 도구
-
-요구 사항: Python 3.10+ (Windows), 그 외 의존성 없음.
-subtree/개별 파일 추적(`--track-files`, `folder_files`, `stale_files`)은 지원하지 않는다.
-
-```powershell
-python scan.py            # 전체 스캔 + DB 생성 (data/home_folders.db)
-python scan.py --quick    # 용량 위주 빠른 스캔 (exe 버전정보 생략)
-python scan.py --known-only   # 폴더 재스캔 없이 큐레이션 매핑만 DB에 적용
-
-python query.py stats
-python query.py lookup Chrome
-python query.py detail "%USERPROFILE%\AppData\Local\Google"
-python query.py largest --limit 20
-python query.py unknown --min-mb 50   # 정체를 조사해야 할 폴더
-python query.py stale                 # 오래되고 크고 미연결된 폴더
-python query.py program "Visual Studio Code"
-python query.py orphans       # 프로그램은 사라졌는데 폴더만 남은 삭제 후보
-python query.py removed       # 이전 스캔에 있다가 사라진 프로그램 (= 삭제한 프로그램)
-python query.py history vexp  # 폴더가 마지막으로 있던 스캔과 처음 없어진 스캔 사이 구간
-python query.py usage         # 프로그램↔폴더 사용 관찰 (--sort last|hits|first, --program 이름)
-
-python scan.py --usage-detail # 사용 관찰에 마지막 사용 시각·HIT 수까지 기록 (기본은 최초 1회만)
-```
-
 ## MCP server
 
-정본인 `home-db mcp`는 MCP SDK 없이 stdio JSON-RPC로 MCP 프로토콜을 직접 구현하므로
+`home-db mcp`는 MCP SDK 없이 stdio JSON-RPC로 MCP 프로토콜을 직접 구현하므로
 어떤 MCP 클라이언트(OpenCode, Claude Code, Cursor 등)에도 그대로 붙일 수 있다.
 
 OpenCode (`opencode.json`) 예시:
@@ -108,11 +82,6 @@ OpenCode (`opencode.json`) 예시:
 `program_folders`, `search_folders`, `folder_history`, `usage_report`,
 `folder_files`(opt-in 파일 추적 결과), `stale_files`(N일 이상 접근 없는 파일),
 `add_folder_note`(쓰기), `set_cleanup_action`(쓰기).
-
-레거시 `mcp_server.py`도 같은 도구 중 일부(`usage_report` 포함)를 제공하지만
-`folder_files`/`stale_files`는 없다.
-
-프로토콜 테스트(레거시): `python test_mcp.py`
 
 **파일 삭제 도구는 없다.** 이 DB는 "무엇이고 근거가 무엇인가"만 알려주고,
 실제 삭제 판단·실행은 사람이 한다.
@@ -143,7 +112,7 @@ OpenCode (`opencode.json`) 예시:
 - `process_path` 90 — 실행 중 프로세스 exe가 그 폴더 안 (공용 런타임은 60)
 - `exe_version` 70–85 — 폴더 안 exe의 ProductName
 - `name_match` 80 — 폴더명 ≈ 프로그램명
-- `curated` 75 — `known_mappings.py`의 조사 지식
+- `curated` 75 — `known_mappings.json`의 조사 지식
 
 자세한 DDL은 [`schema.sql`](schema.sql) 참고.
 
@@ -157,9 +126,9 @@ VS Code에서 확장을 지운 것도 `removed`로 잡히고 폴더의 삭제 �
 `history` 명령으로 "마지막으로 있던 스캔 ~ 처음 없어진 스캔" 구간까지 특정할 수 있다.
 프로그램을 지우고 다시 스캔하면:
 
-- `python query.py removed` — 이전 스냅샷에는 있었지만 최신 스캔에 없는 프로그램,
+- `home-db query removed` — 이전 스냅샷에는 있었지만 최신 스캔에 없는 프로그램,
   즉 **사용자가 삭제한 프로그램** 목록
-- `python query.py orphans` — 연결된 프로그램이 전부 사라진 폴더(삭제 후보)
+- `home-db query orphans` — 연결된 프로그램이 전부 사라진 폴더(삭제 후보)
 
 판정 티어:
 
@@ -174,12 +143,12 @@ VS Code에서 확장을 지운 것도 `removed`로 잡히고 폴더의 삭제 �
 
 ## Curated mappings
 
-`known_mappings.py`는 폴더 패턴 → 프로그램/설명 지식 베이스다. 스캔 결과의
-미연결 폴더를 보고 AI(또는 사람)가 새 매핑을 추가한 뒤 `python scan.py --known-only`
-로 DB에 반영한다.
+`known_mappings.json`은 폴더 패턴 → 프로그램/설명 지식 베이스다. 스캔 결과의
+미연결 폴더를 보고 AI(또는 사람)가 JSON에 새 매핑을 추가한 뒤
+`home-db scan --known-only` 로 DB에 반영한다.
 
 AI 에이전트는 clone 없이 GitHub raw JSON으로 이 지식 베이스를 바로 읽어
-폴더 정체 조사에 쓸 수 있다 (`python export_mappings.py`로 재생성):
+폴더 정체 조사에 쓸 수 있다:
 
 ```
 https://raw.githubusercontent.com/<owner>/home-folders-db/main/known_mappings.json
@@ -189,42 +158,17 @@ https://raw.githubusercontent.com/<owner>/home-folders-db/main/known_mappings.js
 AI가 이 JSON과 대조해 "이 폴더는 X 프로그램의 Y 데이터"를 근거와 함께 답한다.
 개인 PC의 인벤토리(용량·경로)는 DB에 남고, 레포에는 일반 지식만 공유된다.
 
-이 PC에서만 확인되는 개별 앱 관찰(용량·날짜 포함)은 `known_mappings_local.py`에
+이 PC에서만 확인되는 개별 앱 관찰(용량·날짜 포함)은 `known_mappings_local.json`에
 두면 자동으로 병합되며, 이 파일은 `.gitignore` 대상이라 공개 레포에 올라가지 않는다.
 
-## Optional: Tistory export
+## C++ DB 도구: home-db
 
-`tistory_export.py`는 DB에서 블로그 발행용 마크다운(인덱스 글 + 폴더별 글)과
-`manifest.json`을 생성한다. 실제 발행은 티스토리 MCP 도구 등으로 수행하고,
-발행 후 `record_tistory.py`로 `post_id`를 DB에 연결한다. 로컬 경로가 섞이므로
-기본 전제는 **비공개(private)** 발행이다.
+`native/db` 는 분석/DB 도구를 C++ 하나의 exe 로 통합한다 (의존성 없음, JSON 파서 자체 구현).
+빌드와 기본 명령은 위 Quick start 참고.
 
-## C++ DB 도구: home-db (정본)
-
-`native/db` 는 분석/DB 도구를 C++ 하나의 exe 로 통합한다 (의존성 없음, JSON 파서 자체 구현):
-
-```powershell
-cmake -S native/db -B native/db/build -A x64
-cmake --build native/db/build --config Release
-
-set HOME_DB=native\db\build\Release\home-db.exe
-%HOME_DB% scan --db data\home_folders.db                  # 전체 스캔
-%HOME_DB% scan --db data\home_folders.db --known-only     # 매핑만 적용
-%HOME_DB% scan --db data\home_folders.db --no-probe       # 사용중 판정(Restart Manager) 생략
-%HOME_DB% scan --db data\home_folders.db --track-files    # 개별 파일 추적(opt-in) 포함 스캔
-%HOME_DB% scan --db data\home_folders.db --no-subtree     # subtree 추적 끔 (기존 하위 행은 is_present=0)
-%HOME_DB% query stats --db data\home_folders.db
-%HOME_DB% query lookup Chrome --db data\home_folders.db
-%HOME_DB% query orphans --db data\home_folders.db
-%HOME_DB% query files --db data\home_folders.db "%LOCALAPPDATA%\copilot" --recursive --limit 20
-%HOME_DB% query stale-files --db data\home_folders.db --days 90 --min-mb 1
-%HOME_DB% mcp --db data\home_folders.db                   # MCP stdio 서버
-```
-
-Python 도구(`scan.py`, `query.py`, `mcp_server.py`)는 레거시로 남겨 둔다.
-같은 DB를 사용하며, orphan 판정은 parity 테스트(`tests/test_orphan_rules.py`의
-`OrphanParityTest`, 환경변수 `HOME_DB`로 exe 지정)가 두 구현의 결과가 같은지 고정한다.
 매핑 지식은 `known_mappings.json`(+ 있으면 `known_mappings_local.json`)에서 읽는다.
+`home-db mcp` 는 MCP stdio 서버, `home-db query <cmd>` 는 조회 CLI,
+`home-db scan` 은 폴더·프로그램·사용 기록 수집기다.
 
 ## Native apps (선택): 상주 수집기 + UI
 
@@ -276,11 +220,17 @@ exclude=C:\Windows\Temp
 "서비스로 실행"을 켜면 UI 트레이 자동 실행도 함께 등록된다.
 
 ```powershell
-# UI 설정 패널의 "서비스로 실행" 체크 (UAC 승인) 또는 스크립트 직접 실행
+# UI 설정 패널의 "서비스로 실행" 체크 (UAC 승인) 또는 관리자 PowerShell 에서 직접 실행
 cd native\core
-.\install_service.ps1 -Database "C:\path\to\data\home_folders.db"
+.\install_service.ps1 -Database "C:\path\to\data\home_folders.db" `
+  -Exe "R:\path\to\home-usage.exe" -Root "C:\Users\<you>" `
+  -Log "C:\Users\<you>\AppData\Local\home-folders-db\home-usage.log"
 .\uninstall_service.ps1
 ```
+
+설치 스크립트는 서비스 exe를 `%ProgramFiles%\HomeCleanup`으로 복사하고
+(사용자 쓰기 가능 폴더의 exe를 SYSTEM으로 실행하지 않도록) DB 폴더 ACL은
+설치한 사용자만 수정할 수 있게 제한한다.
 
 UI는 단일 인스턴스로 동작한다. 트레이에 이미 상주 중일 때 다시 실행하면
 새 인스턴스를 만들지 않고 기존 인스턴스의 창을 연다.
@@ -300,13 +250,12 @@ LocalSystem 계정으로 돌기 때문에 `--root`(사용자 홈), `--db`, `--lo
 ## Tests / CI
 
 ```powershell
-python -m unittest discover -s tests -v
 # C++ home-db 통합 테스트 (subtree/개별 파일/stale/오래된 파일 목록/MCP)
 pwsh tests/test_native_subtree.ps1 -HomeDb native/db/build/Release/home-db.exe
 ```
 
-orphan 판정 규칙(사용중 제외·컨테이너 제외·exe 가드·스냅샷 확정)을 fixture DB로 고정한다.
-GitHub Actions(`.github/workflows/ci.yml`)가 Python 테스트, C++ 통합 테스트, C++ 코어, C# UI 빌드를 모두 확인한다.
+GitHub Actions(`.github/workflows/ci.yml`)가 C++ DB 도구·코어, C# UI 빌드와
+통합 테스트를 모두 확인한다.
 
 ## Privacy / safety
 
@@ -320,18 +269,15 @@ GitHub Actions(`.github/workflows/ci.yml`)가 Python 테스트, C++ 통합 테�
 
 ```
 home-folders-db/
-├─ schema.sql             DB 설계
-├─ scan.py                수집기 (레지스트리 + 프로세스 + exe 버전정보 + 용량)
-├─ known_mappings.py      큐레이션 지식 (일반)
-├─ known_mappings.json    AI용 매핑 JSON (export_mappings.py 생성, GitHub raw 공개)
-├─ known_mappings_local.py  로컬 전용 지식 (gitignore, 선택)
-├─ db_query.py            조회 공용 로직
-├─ query.py               CLI 조회
-├─ mcp_server.py          MCP 서버 (stdio, 의존성 없음)
-├─ test_mcp.py            MCP 프로토콜 테스트
-├─ tistory_export.py      (선택) 블로그 발행용 마크다운 생성
-├─ record_tistory.py      (선택) 발행 기록을 DB에 연결
-└─ data/home_folders.db   실제 DB (gitignore, scan.py가 생성)
+├─ schema.sql                  DB 설계
+├─ known_mappings.json         큐레이션 지식 (일반, GitHub raw 공개)
+├─ known_mappings_local.json   로컬 전용 지식 (gitignore, 선택)
+├─ native/
+│  ├─ db/                      home-db: 스캔·조회·MCP (C++)
+│  ├─ core/                    home-usage: 상주 수집기 + 서비스 스크립트 (C++)
+│  └─ ui/                      home-cleanup-ui: WPF UI (C#)
+├─ tests/test_native_subtree.ps1  C++ DB 통합 테스트
+└─ data/home_folders.db        실제 DB (gitignore, 스캔이 생성)
 ```
 
 ## License

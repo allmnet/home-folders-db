@@ -1,4 +1,4 @@
-// home-db: DB 분석/조회/MCP 통합 CLI (Python scan.py/query.py/mcp_server.py 의 C++ 구현)
+// home-db: DB 분석/조회/MCP 통합 CLI
 //
 //   home-db scan  [options]   Home/AppData 폴더 -> 프로그램 연결 DB 수집
 //   home-db query <cmd>       DB 조회 (stats, lookup, detail, orphans, history, usage ...)

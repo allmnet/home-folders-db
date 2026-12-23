@@ -1,4 +1,4 @@
-// home-db query: DB 조회 CLI 와 삭제 후보 판정 (query.py + db_query.py 의 C++ 포팅)
+// home-db query: DB 조회 CLI 와 삭제 후보 판정
 #include <ctime>
 #include <set>
 

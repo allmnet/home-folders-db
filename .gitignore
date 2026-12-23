@@ -7,13 +7,7 @@ reports/
 tistory_posts/
 
 # 로컬 전용 큐레이션 매핑 (이 PC에서만 확인되는 개별 앱 관찰)
-known_mappings_local.py
 known_mappings_local.json
-
-# 파이썬
-__pycache__/
-*.py[cod]
-.venv/
 
 # 네이티브 빌드 산출물
 native/core/build/

@@ -56,9 +56,10 @@ foreach ($suffix in '', '-wal', '-shm') {
 
 # 서비스는 LocalSystem 으로 돌기 때문에 사용자 홈/DB/로그 경로를 명시적으로 넘긴다.
 $binPath = "`"$installedExe`" --service --service-name $Name --db `"$Database`" --root `"$Root`" --log `"$Log`""
-sc.exe create $Name binPath= $binPath start= auto DisplayName= "Home folder usage tracker"
-sc.exe description $Name "Home/AppData 폴더 사용 추적 수집기 (home-folders-db)"
+# sc.exe create 는 공백 포함 경로 + 내장 따옴표를 PowerShell 이 재인용하며 깨질 수 있어 New-Service 를 쓴다.
+New-Service -Name $Name -BinaryPathName $binPath -DisplayName "Home folder usage tracker" `
+    -Description "Home/AppData 폴더 사용 추적 수집기 (home-folders-db)" -StartupType Automatic
 # 충돌/종료 시 60초 후 자동 재시작 (실패 복구)
-sc.exe failure $Name reset= 86400 actions= restart/60000/restart/60000/restart/60000
-sc.exe start $Name
-sc.exe query $Name
+sc.exe failure $Name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
+Start-Service $Name
+Get-Service $Name

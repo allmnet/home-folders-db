@@ -145,7 +145,7 @@ CREATE TABLE IF NOT EXISTS folder_seen_runs (
 
 -- ---------------------------------------------------------------- 사용 관찰 (옵션)
 -- 기본: (프로그램, 폴더) 쌍당 한 행, 최초 관찰 시점만 저장한다 (ON CONFLICT DO NOTHING).
--- `scan.py --usage-detail` 옵션을 켜면 같은 행의 last_seen_at 과 hits(관측 횟수)를 갱신한다.
+-- `home-db scan --usage-detail` 옵션을 켜면 같은 행의 last_seen_at 과 hits(관측 횟수)를 갱신한다.
 CREATE TABLE IF NOT EXISTS program_folder_usage (
     program_id    INTEGER NOT NULL REFERENCES programs(id),
     folder_id     INTEGER NOT NULL REFERENCES folders(id),

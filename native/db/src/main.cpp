@@ -24,7 +24,14 @@ static int usage() {
 int wmain(int argc, wchar_t **argv) {
     if (argc < 2) return usage();
     std::wstring cmd = argv[1];
-    if (cmd == L"scan") return cmd_scan(argc, argv);
+    if (cmd == L"scan") {
+        try {
+            return cmd_scan(argc, argv);
+        } catch (const std::exception &e) {
+            std::fwprintf(stderr, L"scan failed: %hs\n", e.what());
+            return 1;
+        }
+    }
     if (cmd == L"query") return cmd_query(argc, argv);
     if (cmd == L"mcp") return cmd_mcp(argc, argv);
     if (cmd == L"--help" || cmd == L"-h" || cmd == L"help") return usage();

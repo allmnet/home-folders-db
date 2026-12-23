@@ -256,6 +256,121 @@ bool read_file_utf8(const std::wstring &path, std::string &out) {
     return true;
 }
 
+// schema.sql 탐색: exe 폴더에서 위로 6단계(예: native/db/build/Release -> 레포 루트) + 현재 디렉터리 폴백.
+// 작업 디렉터리에만 의존하면 다른 위치에서 실행한 스캔이 조용히 스키마 없이 진행된다.
+bool load_schema(std::string &out) {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n > 0) {
+        std::wstring dir(buf, n);
+        size_t pos = dir.find_last_of(L'\\');
+        if (pos != std::wstring::npos) dir.resize(pos);
+        for (int i = 0; i < 6 && !dir.empty(); ++i) {
+            if (read_file_utf8(dir + L"\\schema.sql", out)) return true;
+            pos = dir.find_last_of(L'\\');
+            if (pos == std::wstring::npos) break;
+            dir.resize(pos);
+        }
+    }
+    return read_file_utf8(L"schema.sql", out);
+}
+
+bool folders_path_is_nocase(Sqlite &db) {
+    Stmt st(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='folders'");
+    if (!st.step()) return true; // 테이블이 아직 없으면 스키마 생성에 맡긴다
+    std::string low = st.col_text(0);
+    for (auto &c : low) c = (char)tolower((unsigned char)c);
+    return low.find("collate nocase") != std::string::npos;
+}
+
+// 기존 DB의 folders.path 를 대소문자 무시 UNIQUE 로 바꾼다.
+// Windows 경로는 대소문자를 구분하지 않으므로 BINARY collation 에서는 중복 행이 생길 수 있다.
+// 대소문자만 다른 중복 행이 있으면 가장 작은 id 를 정규 행으로 남기고 자식 참조를 그쪽으로 옮긴다.
+void migrate_folders_path_nocase(Sqlite &db) {
+    if (scalar_i64(db, "SELECT count(*) FROM sqlite_master WHERE name='folders'") == 0) return;
+    if (folders_path_is_nocase(db)) return;
+    logf("[migrate] folders.path 를 COLLATE NOCASE 로 변환합니다");
+    db.run("DROP TABLE IF EXISTS temp.dupmap;");
+    db.run("PRAGMA foreign_keys=OFF;");
+    // DROP TABLE 후 RENAME 시점에 뷰(v_*)가 folders 를 참조하면 SQLite 가 뷰를 검증해 실패하므로
+    // rename 동안만 레거시 동작(뷰/자식 FK 이름 미갱신)으로 바꿔 둔다.
+    db.run("PRAGMA legacy_alter_table=ON;");
+    if (!db.run("BEGIN IMMEDIATE;")) {
+        db.run("PRAGMA legacy_alter_table=OFF;");
+        db.run("PRAGMA foreign_keys=ON;");
+        return;
+    }
+    bool ok = true;
+    auto run_ok = [&](const std::string &sql) {
+        if (ok && !db.run(sql)) ok = false;
+    };
+    run_ok("CREATE TEMP TABLE dupmap(old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL);");
+    run_ok("INSERT INTO dupmap SELECT f.id,"
+           " (SELECT min(f2.id) FROM folders f2 WHERE lower(f2.path)=lower(f.path))"
+           " FROM folders f"
+           " WHERE EXISTS (SELECT 1 FROM folders f3 WHERE lower(f3.path)=lower(f.path) AND f3.id<>f.id)"
+           " AND f.id <> (SELECT min(f4.id) FROM folders f4 WHERE lower(f4.path)=lower(f.path));");
+    long long dups = ok ? scalar_i64(db, "SELECT count(*) FROM dupmap") : 0;
+    if (ok && dups > 0) {
+        for (const char *t : {"executables", "folder_programs", "folder_notes", "program_folder_usage",
+                              "folder_seen_runs", "folder_program_seen_runs", "folder_flags", "files",
+                              "recycled_items", "tistory_posts"}) {
+            run_ok(std::string("UPDATE OR IGNORE ") + t +
+                   " SET folder_id=(SELECT new_id FROM dupmap WHERE old_id=" + t + ".folder_id)"
+                   " WHERE folder_id IN (SELECT old_id FROM dupmap);");
+            run_ok(std::string("DELETE FROM ") + t + " WHERE folder_id IN (SELECT old_id FROM dupmap);");
+        }
+        run_ok("DELETE FROM folders WHERE id IN (SELECT old_id FROM dupmap);");
+        logf("[migrate] 대소문자 중복 폴더 행 %lld개를 정규 행으로 통합했습니다", dups);
+    }
+    run_ok("DROP TABLE IF EXISTS folders_new;");
+    run_ok("CREATE TABLE folders_new ("
+           " id INTEGER PRIMARY KEY,"
+           " path TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+           " name TEXT NOT NULL,"
+           " parent_path TEXT,"
+           " root_type TEXT NOT NULL,"
+           " size_bytes INTEGER NOT NULL DEFAULT 0,"
+           " file_count INTEGER NOT NULL DEFAULT 0,"
+           " dir_count INTEGER NOT NULL DEFAULT 0,"
+           " newest_mtime TEXT,"
+           " oldest_mtime TEXT,"
+           " sample_files TEXT,"
+           " top_extensions TEXT,"
+           " is_present INTEGER NOT NULL DEFAULT 1,"
+           " is_reparse INTEGER NOT NULL DEFAULT 0,"
+           " in_use_now INTEGER NOT NULL DEFAULT 0,"
+           " in_use_by TEXT,"
+           " folder_kind TEXT,"
+           " cleanup_action TEXT NOT NULL DEFAULT 'review',"
+           " first_seen_at TEXT NOT NULL,"
+           " last_seen_at TEXT NOT NULL,"
+           " scan_run_id INTEGER REFERENCES scan_runs(id)"
+           ");");
+    run_ok("INSERT INTO folders_new(id,path,name,parent_path,root_type,size_bytes,file_count,dir_count,"
+           "newest_mtime,oldest_mtime,sample_files,top_extensions,is_present,is_reparse,in_use_now,in_use_by,"
+           "folder_kind,cleanup_action,first_seen_at,last_seen_at,scan_run_id)"
+           " SELECT id,path,name,parent_path,root_type,size_bytes,file_count,dir_count,"
+           "newest_mtime,oldest_mtime,sample_files,top_extensions,is_present,is_reparse,in_use_now,in_use_by,"
+           "folder_kind,cleanup_action,first_seen_at,last_seen_at,scan_run_id FROM folders;");
+    run_ok("DROP TABLE folders;");
+    run_ok("ALTER TABLE folders_new RENAME TO folders;");
+    run_ok("CREATE INDEX IF NOT EXISTS idx_folders_root ON folders(root_type, is_present);");
+    run_ok("CREATE INDEX IF NOT EXISTS idx_folders_size ON folders(size_bytes DESC);");
+    run_ok("DROP TABLE IF EXISTS temp.dupmap;");
+    if (!ok) {
+        logf("[migrate] WARNING: folders.path 변환 실패 - 변경을 롤백합니다");
+        db.run("ROLLBACK;");
+        db.run("DROP TABLE IF EXISTS temp.dupmap;");
+    } else {
+        db.run("COMMIT;");
+    }
+    db.run("PRAGMA legacy_alter_table=OFF;");
+    db.run("PRAGMA foreign_keys=ON;");
+    if (ok && !folders_path_is_nocase(db))
+        logf("[migrate] WARNING: folders.path collation 변환이 적용되지 않았습니다");
+}
+
 std::vector<RegProg> editor_extensions() {
     std::vector<RegProg> out;
     std::set<std::wstring> seen;
@@ -523,12 +638,14 @@ void persist_subtree_node(Sqlite &db, SubtreeDir &node, long long inherit_pid, i
         Stmt up(db, "UPDATE folders SET parent_path=?, folder_kind=?, cleanup_action=?, in_use_now=0, in_use_by=NULL WHERE id=?");
         std::wstring parent = node.parent_path;
         up.text(1, utf8_from_w(parent)).text(2, kind).text(3, action).i64(4, fid);
-        up.done();
+        if (!up.done())
+            logf("[db] subtree folder update failed id=%lld: %s", fid, db.error().c_str());
     }
     {
         Stmt del(db, "DELETE FROM folder_programs WHERE folder_id=?");
         del.i64(1, fid);
-        del.done();
+        if (!del.done())
+            logf("[db] subtree link delete failed id=%lld: %s", fid, db.error().c_str());
     }
     if (inherit_pid > 0)
         link(db, fid, inherit_pid, inherit_conf, "parent_inherit",
@@ -547,8 +664,8 @@ void persist_subtree_node(Sqlite &db, SubtreeDir &node, long long inherit_pid, i
             ins.reset();
             ins.i64(1, fid).text(2, utf8_from_w(f.path)).text(3, utf8_from_w(f.name)).i64(4, f.size)
                .text(5, f.mtime).text(6, ts).text(7, ts).i64(8, run_id);
-            ins.done();
-            files_written++;
+            if (ins.done()) files_written++;
+            else logf("[db] file insert failed path=%s: %s", utf8_from_w(f.path).c_str(), db.error().c_str());
         }
     }
     for (auto &ch : node.children)
@@ -619,8 +736,8 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
                 ins.reset();
                 ins.i64(1, root_fid).text(2, utf8_from_w(f.path)).text(3, utf8_from_w(f.name)).i64(4, f.size)
                    .text(5, f.mtime).text(6, ts).text(7, ts).i64(8, run_id);
-                ins.done();
-                files_written++;
+                if (ins.done()) files_written++;
+                else logf("[db] root file insert failed path=%s: %s", utf8_from_w(f.path).c_str(), db.error().c_str());
             }
         }
         // 루트의 직계 하위 디렉터리
@@ -796,13 +913,9 @@ int cmd_scan(int argc, wchar_t **argv) {
         if (!local.empty()) opt.subtrees.push_back(local + L"\\copilot");
     }
 
-    std::wstring schema_path = L"schema.sql";
     std::string schema;
-    if (!read_file_utf8(schema_path, schema)) { /* 실행 위치에 없으면 DB에 이미 스키마가 있다고 가정 */ }
-    else {
-        // UTF-8 BOM 제거
-        if (schema.rfind("\xEF\xBB\xBF", 0) == 0) schema = schema.substr(3);
-    }
+    bool have_schema = load_schema(schema);
+    if (have_schema && schema.rfind("\xEF\xBB\xBF", 0) == 0) schema = schema.substr(3);
 
     Sqlite db;
     if (!db.open(opt.db_path)) {
@@ -810,7 +923,12 @@ int cmd_scan(int argc, wchar_t **argv) {
         return 2;
     }
     bool has_folders = scalar_i64(db, "SELECT count(*) FROM sqlite_master WHERE name='folders'") > 0;
-    if (!schema.empty() && (has_folders == false || true)) db.run(schema); // IF NOT EXISTS 라 매번 안전
+    if (!schema.empty()) db.run(schema); // IF NOT EXISTS 라 매번 안전
+    else if (!has_folders) {
+        logf("schema.sql 을 찾을 수 없습니다 (exe 폴더 또는 상위 폴더에 두세요)");
+        return 2;
+    }
+    migrate_folders_path_nocase(db);
 
     std::vector<KMap> mappings = load_mappings(opt.mappings);
     auto local = load_mappings(opt.local_mappings);
@@ -896,6 +1014,13 @@ int cmd_scan(int argc, wchar_t **argv) {
         return 0;
     }
 
+    // 이전 실행이 중간에 죽어 'running' 으로 남은 기록을 마감한다 (프로세스가 강제 종료된 경우)
+    {
+        Stmt stale(db, "UPDATE scan_runs SET status='failed', finished_at=? WHERE status='running'");
+        stale.text(1, ts);
+        stale.done();
+    }
+
     // 스캔 실행 기록
     long long run_id;
     {
@@ -905,6 +1030,21 @@ int cmd_scan(int argc, wchar_t **argv) {
         st.done();
         run_id = st.last_id();
     }
+    // 예외로 중단되면 실행 기록을 'failed' 로 마감한다 (정상 종료 시 finished=true)
+    struct RunGuard {
+        Sqlite *db;
+        long long id;
+        bool finished = false;
+        ~RunGuard() {
+            if (finished || id <= 0) return;
+            try {
+                Stmt up(*db, "UPDATE scan_runs SET status='failed', finished_at=? WHERE id=? AND status='running'");
+                up.text(1, now_iso()).i64(2, id);
+                up.done();
+            } catch (...) {
+            }
+        }
+    } run_guard{&db, run_id};
 
     // 프로그램/확장/프로세스/핸들
     auto progs = registry_programs();
@@ -1263,5 +1403,6 @@ int cmd_scan(int argc, wchar_t **argv) {
                " lower(name) IN (" + noise + ") OR name LIKE 'pid-%')");
     }
     logf("[done] folders=%lld linked=%lld unknown=%lld", fcount, linked, fcount - linked);
+    run_guard.finished = true;
     return 0;
 }

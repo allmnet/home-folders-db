@@ -11,7 +11,10 @@
 
 실행: python -m unittest discover -s tests -v
 """
+import json
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -97,6 +100,41 @@ class OrphanRulesTest(unittest.TestCase):
         removed = {r["name"] for r in dq.removed_programs(self.conn)}
         self.assertIn("GoneApp", removed)
         self.assertNotIn("AliveApp", removed)
+
+
+def _find_home_db():
+    env = os.environ.get("HOME_DB")
+    if env:
+        return Path(env)
+    for rel in ("native/db/build/Release/home-db.exe", "native/db/build/home-db.exe"):
+        p = REPO / rel
+        if p.exists():
+            return p
+    return None
+
+
+@unittest.skipUnless(_find_home_db() is not None, "home-db.exe not built (set HOME_DB)")
+class OrphanParityTest(unittest.TestCase):
+    """C++ home-db 의 orphan 판정이 Python db_query 와 같은지 고정한다."""
+
+    def test_cpp_orphans_match_python(self):
+        fixture = OrphanRulesTest(methodName="test_orphan_tiers_and_guards")
+        fixture.setUp()
+        try:
+            expected = {o["name"]: o["tier"] for o in dq.orphan_candidates(fixture.conn)}
+            fixture.conn.commit()
+            db_path = fixture.tmp_path / "t.db"
+            exe = _find_home_db()
+            proc = subprocess.run(
+                [str(exe), "query", "orphans", "--db", str(db_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = json.loads(proc.stdout)
+            actual = {r["name"]: r["tier"] for r in rows}
+            self.assertEqual(actual, expected)
+        finally:
+            fixture.tearDown()
 
 
 if __name__ == "__main__":

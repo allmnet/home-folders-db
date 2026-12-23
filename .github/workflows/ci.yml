@@ -14,13 +14,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Build C++ DB tool
+        shell: pwsh
+        run: |
+          cmake -S native/db -B native/db/build -A x64
+          cmake --build native/db/build --config Release
+
       - name: Python compile check
         shell: pwsh
         run: |
           python -m py_compile scan.py db_query.py query.py mcp_server.py tistory_export.py known_mappings.py export_mappings.py
 
-      - name: Python unit tests
+      - name: Python unit tests (incl. C++ orphan parity)
         shell: pwsh
+        env:
+          HOME_DB: native/db/build/Release/home-db.exe
         run: python -m unittest discover -s tests -v
 
       - uses: actions/setup-dotnet@v4
@@ -36,12 +44,6 @@ jobs:
         run: |
           cmake -S native/core -B native/core/build -A x64
           cmake --build native/core/build --config Release
-
-      - name: Build C++ DB tool
-        shell: pwsh
-        run: |
-          cmake -S native/db -B native/db/build -A x64
-          cmake --build native/db/build --config Release
 
       - name: C++ DB integration test (subtree/files/stale)
         shell: pwsh

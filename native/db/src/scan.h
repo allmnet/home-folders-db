@@ -56,7 +56,9 @@ inline void link(Sqlite &db, long long folder_id, long long program_id, int conf
             " VALUES(?,?,?,?,?,?) ON CONFLICT(folder_id,program_id,match_type) DO UPDATE SET"
             " confidence=excluded.confidence, evidence=excluded.evidence");
     st.i64(1, folder_id).i64(2, program_id).i64(3, confidence).text(4, match_type).text(5, evidence).text(6, ts);
-    st.done();
+    if (!st.done())
+        logf("[db] link failed folder=%lld program=%lld type=%s: %s",
+             folder_id, program_id, match_type.c_str(), db.error().c_str());
 }
 
 inline void record_usage(Sqlite &db, long long program_id, long long folder_id, const std::string &ts, bool detail) {
@@ -66,13 +68,17 @@ inline void record_usage(Sqlite &db, long long program_id, long long folder_id, 
                 " VALUES(?,?,?,?,1) ON CONFLICT(program_id,folder_id)"
                 " DO UPDATE SET last_seen_at=excluded.last_seen_at, hits=hits+1");
         st.i64(1, program_id).i64(2, folder_id).text(3, ts).text(4, ts);
-        st.done();
+        if (!st.done())
+            logf("[db] record_usage(detail) failed program=%lld folder=%lld: %s",
+                 program_id, folder_id, db.error().c_str());
     } else {
         Stmt st(db,
                 "INSERT INTO program_folder_usage(program_id,folder_id,first_seen_at) VALUES(?,?,?)"
                 " ON CONFLICT(program_id,folder_id) DO NOTHING");
         st.i64(1, program_id).i64(2, folder_id).text(3, ts);
-        st.done();
+        if (!st.done())
+            logf("[db] record_usage failed program=%lld folder=%lld: %s",
+                 program_id, folder_id, db.error().c_str());
     }
 }
 
@@ -121,7 +127,10 @@ inline long long upsert_folder(Sqlite &db, const std::wstring &path, const std::
     st.text(10, samples_json).text(11, ext_json).i64(12, is_reparse ? 1 : 0);
     if (kind.empty()) st.text(13, ""); else st.text(13, kind);
     st.text(14, action).text(15, ts).text(16, ts).i64(17, run_id);
-    return st.step() ? st.col_i64(0) : -1;
+    long long id = st.step() ? st.col_i64(0) : -1;
+    if (id < 0)
+        logf("[db] folder upsert failed path=%s: %s", utf8_from_w(path).c_str(), db.error().c_str());
+    return id;
 }
 
 // ------------------------------------------------------------------ 분류

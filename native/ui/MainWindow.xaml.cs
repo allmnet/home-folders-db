@@ -966,8 +966,15 @@ public partial class MainWindow : Window
             }
             try
             {
+                bool existed = Directory.Exists(it.Path) || File.Exists(it.Path);
                 if (Directory.Exists(it.Path)) Recycle(it.Path, isDir: true);
                 else if (File.Exists(it.Path)) Recycle(it.Path, isDir: false);
+                // 이동이 실제로 끝났는지 확인하기 전에는 DB 를 갱신하지 않는다
+                if (existed && (Directory.Exists(it.Path) || File.Exists(it.Path)))
+                {
+                    errors.Add($"{it.Path} (휴지통 이동 미완료)");
+                    continue;
+                }
                 using var cmd = conn.CreateCommand();
                 // 부모를 보내면 DB 에 남은 하위 폴더 행도 함께 사라진 것으로 표시한다
                 cmd.CommandText = """
@@ -1030,6 +1037,7 @@ public partial class MainWindow : Window
         };
         int rc = SHFileOperation(ref op);
         if (rc != 0) throw new IOException($"휴지통 이동 실패 (code {rc})");
+        if (op.fAnyOperationsAborted) throw new IOException("휴지통 이동이 중단되었습니다");
         _ = isDir;
     }
 }

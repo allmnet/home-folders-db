@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS programs (
 -- cleanup_action: keep | review | cache_candidate | stale_candidate | do_not_delete
 CREATE TABLE IF NOT EXISTS folders (
     id              INTEGER PRIMARY KEY,
-    path            TEXT NOT NULL UNIQUE,      -- 정규화된 절대경로 (소문자 아님, 표기는 보존)
+    path            TEXT NOT NULL UNIQUE COLLATE NOCASE,      -- 정규화된 절대경로 (소문자 아님, 표기는 보존)
     name            TEXT NOT NULL,             -- 폴더명 (basename)
     parent_path     TEXT,
     root_type       TEXT NOT NULL,

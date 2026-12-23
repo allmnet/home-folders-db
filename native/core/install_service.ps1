@@ -2,6 +2,12 @@
 # 관리자 권한 PowerShell 에서 실행:
 #   .\install_service.ps1 -Database "C:\path\to\home_folders.db"
 # 제거: .\uninstall_service.ps1
+#
+# 보안:
+#  - 서비스(LocalSystem) 바이너리는 사용자 쓰기 가능 위치(레포 build 폴더)에 두지 않고
+#    %ProgramFiles%\HomeCleanup 으로 복사해 설치한다 (권한 상승 방지).
+#  - DB 폴더 ACL 은 전체 Users 가 아닌 설치를 실행한 사용자만 Modify 로 제한한다.
+#    (수집기가 SYSTEM 으로 만든 -wal/-shm 은 폴더 생성 권한이 있어야 사용자 도구가 연다.)
 param(
     [string]$Exe,
     [Parameter(Mandatory = $true)][string]$Database,
@@ -30,13 +36,26 @@ for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep -Seconds 1
 }
 
-# 서비스는 LocalSystem 으로 돌기 때문에 사용자 홈/DB/로그 경로를 명시적으로 넘긴다.
-# 주의: LocalSystem 이 만든 SQLite WAL 파일 소유자가 SYSTEM 이 되어, 사용자 계정 도구(UI 등)가
-# DB를 못 여는 경우가 있을 수 있다. 그래서 DB 폴더에 Users 수정 권한을 부여한다.
-$dbDir = Split-Path -Parent $Database
-icacls $dbDir /grant "Users:(OI)(CI)M" /Q | Out-Null
+# 바이너리를 Program Files 로 복사 (LocalSystem 이 사용자 쓰기 가능 폴더의 exe 를 실행하지 않는다)
+$installDir = Join-Path $env:ProgramFiles 'HomeCleanup'
+New-Item -ItemType Directory -Force $installDir | Out-Null
+$installedExe = Join-Path $installDir 'home-usage.exe'
+Copy-Item -Force $Exe $installedExe
+icacls $installDir /grant "Users:(OI)(CI)RX" /Q | Out-Null
 
-$binPath = "`"$Exe`" --service --service-name $Name --db `"$Database`" --root `"$Root`" --log `"$Log`""
+# DB 폴더: 설치한 사용자만 Modify (SYSTEM 은 기본 Full Control)
+# 주의: LocalSystem 이 만든 SQLite WAL 파일 소유자가 SYSTEM 이 되어, 사용자 계정 도구(UI 등)가
+# DB를 못 여는 경우가 있을 수 있다. 그래서 DB 폴더와 기존 WAL 파일에 해당 사용자만 권한을 준다.
+$dbDir = Split-Path -Parent $Database
+$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+icacls $dbDir /grant "${currentUser}:(OI)(CI)M" /Q | Out-Null
+foreach ($suffix in '', '-wal', '-shm') {
+    $f = $Database + $suffix
+    if (Test-Path $f) { icacls $f /grant "${currentUser}:M" /Q | Out-Null }
+}
+
+# 서비스는 LocalSystem 으로 돌기 때문에 사용자 홈/DB/로그 경로를 명시적으로 넘긴다.
+$binPath = "`"$installedExe`" --service --service-name $Name --db `"$Database`" --root `"$Root`" --log `"$Log`""
 sc.exe create $Name binPath= $binPath start= auto DisplayName= "Home folder usage tracker"
 sc.exe description $Name "Home/AppData 폴더 사용 추적 수집기 (home-folders-db)"
 # 충돌/종료 시 60초 후 자동 재시작 (실패 복구)

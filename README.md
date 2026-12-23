@@ -27,11 +27,44 @@ AppData에는 설치한 프로그램 수만큼 이름만 봐서는 정체를 알
 
 ## Quick start
 
-요구 사항: Python 3.10+ (Windows), 그 외 의존성 없음.
+정본(canonical) 구현은 C++ `home-db`다 (의존성 없음, `winsqlite3.dll` 사용).
+Python 도구는 레거시로 남겨 두며, orphan 판정은 parity 테스트로 두 구현이 같은 결과를 내는지 고정한다.
+요구 사항: Windows, Visual Studio 2022 이상(또는 Build Tools)의 C++ 도구.
 
 ```powershell
 git clone https://github.com/<you>/home-folders-db.git
 cd home-folders-db
+cmake -S native/db -B native/db/build -A x64
+cmake --build native/db/build --config Release
+
+set HOME_DB=native\db\build\Release\home-db.exe
+%HOME_DB% scan --db data\home_folders.db            # 전체 스캔 + DB 생성 (data/home_folders.db)
+%HOME_DB% scan --db data\home_folders.db --known-only   # 폴더 재스캔 없이 큐레이션 매핑만 적용
+
+%HOME_DB% query stats --db data\home_folders.db
+%HOME_DB% query lookup Chrome --db data\home_folders.db
+%HOME_DB% query detail "%USERPROFILE%\AppData\Local\Google" --db data\home_folders.db
+%HOME_DB% query largest --limit 20 --db data\home_folders.db
+%HOME_DB% query unknown --min-mb 50 --db data\home_folders.db   # 정체를 조사해야 할 폴더
+%HOME_DB% query stale --db data\home_folders.db                 # 오래되고 크고 미연결된 폴더
+%HOME_DB% query program "Visual Studio Code" --db data\home_folders.db
+%HOME_DB% query orphans --db data\home_folders.db       # 프로그램은 사라졌는데 폴더만 남은 삭제 후보
+%HOME_DB% query removed --db data\home_folders.db       # 이전 스캔에 있다가 사라진 프로그램 (= 삭제한 프로그램)
+%HOME_DB% query history vexp --db data\home_folders.db  # 폴더가 마지막으로 있던 스캔과 처음 없어진 스캔 사이 구간
+%HOME_DB% query usage --db data\home_folders.db         # 프로그램↔폴더 사용 관찰 (--sort last|hits|first, --program 이름)
+
+%HOME_DB% scan --db data\home_folders.db --usage-detail # 사용 관찰에 마지막 사용 시각·HIT 수까지 기록 (기본은 최초 1회만)
+%HOME_DB% scan --db data\home_folders.db --track-files  # 개별 파일 추적(opt-in) 포함 스캔
+%HOME_DB% query files --db data\home_folders.db "%LOCALAPPDATA%\copilot" --recursive --limit 20
+%HOME_DB% query stale-files --db data\home_folders.db --days 90 --min-mb 1
+```
+
+### 레거시 Python 도구
+
+요구 사항: Python 3.10+ (Windows), 그 외 의존성 없음.
+subtree/개별 파일 추적(`--track-files`, `folder_files`, `stale_files`)은 지원하지 않는다.
+
+```powershell
 python scan.py            # 전체 스캔 + DB 생성 (data/home_folders.db)
 python scan.py --quick    # 용량 위주 빠른 스캔 (exe 버전정보 생략)
 python scan.py --known-only   # 폴더 재스캔 없이 큐레이션 매핑만 DB에 적용
@@ -53,7 +86,7 @@ python scan.py --usage-detail # 사용 관찰에 마지막 사용 시각·HIT �
 
 ## MCP server
 
-`mcp_server.py`는 MCP SDK 없이 stdio JSON-RPC로 MCP 프로토콜을 직접 구현하므로
+정본인 `home-db mcp`는 MCP SDK 없이 stdio JSON-RPC로 MCP 프로토콜을 직접 구현하므로
 어떤 MCP 클라이언트(OpenCode, Claude Code, Cursor 등)에도 그대로 붙일 수 있다.
 
 OpenCode (`opencode.json`) 예시:
@@ -63,7 +96,7 @@ OpenCode (`opencode.json`) 예시:
   "mcp": {
     "home-db": {
       "type": "local",
-      "command": ["python", "C:\\path\\to\\home-folders-db\\mcp_server.py"],
+      "command": ["C:\\path\\to\\home-folders-db\\native\\db\\build\\Release\\home-db.exe", "mcp", "--db", "C:\\path\\to\\home_folders.db"],
       "enabled": true
     }
   }
@@ -72,10 +105,14 @@ OpenCode (`opencode.json`) 예시:
 
 도구: `db_stats`, `lookup_folder`, `folder_detail`, `largest_folders`,
 `unknown_folders`, `stale_candidates`, `orphan_candidates`, `removed_programs`,
-`program_folders`, `search_folders`, `add_folder_note`(쓰기), `set_cleanup_action`(쓰기).
-C++ `home-db mcp` 는 추가로 `usage_report`, `folder_files`, `stale_files`(N일 이상 접근 없는 파일)를 제공한다.
+`program_folders`, `search_folders`, `folder_history`, `usage_report`,
+`folder_files`(opt-in 파일 추적 결과), `stale_files`(N일 이상 접근 없는 파일),
+`add_folder_note`(쓰기), `set_cleanup_action`(쓰기).
 
-프로토콜 테스트: `python test_mcp.py`
+레거시 `mcp_server.py`도 같은 도구 중 일부(`usage_report` 포함)를 제공하지만
+`folder_files`/`stale_files`는 없다.
+
+프로토콜 테스트(레거시): `python test_mcp.py`
 
 **파일 삭제 도구는 없다.** 이 DB는 "무엇이고 근거가 무엇인가"만 알려주고,
 실제 삭제 판단·실행은 사람이 한다.
@@ -162,7 +199,7 @@ AI가 이 JSON과 대조해 "이 폴더는 X 프로그램의 Y 데이터"를 근
 발행 후 `record_tistory.py`로 `post_id`를 DB에 연결한다. 로컬 경로가 섞이므로
 기본 전제는 **비공개(private)** 발행이다.
 
-## C++ DB 도구: home-db (Python 대안)
+## C++ DB 도구: home-db (정본)
 
 `native/db` 는 분석/DB 도구를 C++ 하나의 exe 로 통합한다 (의존성 없음, JSON 파서 자체 구현):
 
@@ -184,7 +221,9 @@ set HOME_DB=native\db\build\Release\home-db.exe
 %HOME_DB% mcp --db data\home_folders.db                   # MCP stdio 서버
 ```
 
-Python 도구(`scan.py`, `query.py`, `mcp_server.py`)와 같은 DB·같은 결과를 목표로 한다.
+Python 도구(`scan.py`, `query.py`, `mcp_server.py`)는 레거시로 남겨 둔다.
+같은 DB를 사용하며, orphan 판정은 parity 테스트(`tests/test_orphan_rules.py`의
+`OrphanParityTest`, 환경변수 `HOME_DB`로 exe 지정)가 두 구현의 결과가 같은지 고정한다.
 매핑 지식은 `known_mappings.json`(+ 있으면 `known_mappings_local.json`)에서 읽는다.
 
 ## Native apps (선택): 상주 수집기 + UI

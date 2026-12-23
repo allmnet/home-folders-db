@@ -19,6 +19,10 @@ public class AppConfig
     public string LogPath { get; set; } = "";
     public bool UsageDetail { get; set; }
     public List<string> Excludes { get; } = new();
+    // 하위 폴더 트리 추적(기본 %LOCALAPPDATA%\copilot 아래 모든 폴더) + opt-in 개별 파일 추적
+    public bool SubtreeEnabled { get; set; } = true;
+    public bool TrackFiles { get; set; }
+    public List<string> Subtrees { get; } = new();
 
     // UI 필터 상태 (창을 닫아도 유지)
     public int FilterDays { get; set; } = 90;
@@ -53,6 +57,9 @@ public class AppConfig
                 case "root": cfg.Root = Environment.ExpandEnvironmentVariables(val); break;
                 case "log": cfg.LogPath = Environment.ExpandEnvironmentVariables(val); break;
                 case "usage_detail": cfg.UsageDetail = val is "1" or "true" or "True"; break;
+                case "subtree_enabled": cfg.SubtreeEnabled = val is "1" or "true" or "True"; break;
+                case "track_files": cfg.TrackFiles = val is "1" or "true" or "True"; break;
+                case "subtree": cfg.Subtrees.Add(Environment.ExpandEnvironmentVariables(val)); break;
                 case "exclude": cfg.Excludes.Add(Environment.ExpandEnvironmentVariables(val)); break;
                 case "filter_days": cfg.FilterDays = int.TryParse(val, out var fd) ? fd : cfg.FilterDays; break;
                 case "filter_min_mb": cfg.FilterMinMb = int.TryParse(val, out var fm) ? fm : cfg.FilterMinMb; break;
@@ -73,6 +80,10 @@ public class AppConfig
         if (!string.IsNullOrWhiteSpace(Root)) lines.Add($"root={Root}");
         if (!string.IsNullOrWhiteSpace(LogPath)) lines.Add($"log={LogPath}");
         lines.Add($"usage_detail={(UsageDetail ? 1 : 0)}");
+        lines.Add($"subtree_enabled={(SubtreeEnabled ? 1 : 0)}");
+        lines.Add($"track_files={(TrackFiles ? 1 : 0)}");
+        foreach (var s in Subtrees.Distinct(StringComparer.OrdinalIgnoreCase))
+            lines.Add($"subtree={s}");
         foreach (var e in Excludes.Distinct(StringComparer.OrdinalIgnoreCase))
             lines.Add($"exclude={e}");
         lines.Add($"filter_days={FilterDays}");
@@ -145,7 +156,7 @@ public static class Cli
         if (args.Length == 0) return false;
         string cmd = args[0].ToLowerInvariant();
         if (cmd is not ("--print-config" or "--set-ui-autostart" or "--set-service" or "--add-exclude" or "--remove-exclude"
-                       or "--set-usage-detail" or "--set-db" or "--mcp" or "--service-status"))
+                       or "--set-usage-detail" or "--set-track-files" or "--set-subtree" or "--set-db" or "--mcp" or "--service-status"))
             return false;
         if (!AttachConsole(unchecked((uint)-1))) AllocConsole();
         for (int i = 0; i + 1 < args.Length; i++)
@@ -157,6 +168,9 @@ public static class Cli
                 Console.WriteLine($"path={AppConfig.ConfigPath}");
                 Console.WriteLine($"db={cfg.DbPath}");
                 Console.WriteLine($"usage_detail={(cfg.UsageDetail ? 1 : 0)}");
+                Console.WriteLine($"subtree_enabled={(cfg.SubtreeEnabled ? 1 : 0)}");
+                Console.WriteLine($"track_files={(cfg.TrackFiles ? 1 : 0)}");
+                foreach (var s in cfg.Subtrees) Console.WriteLine($"subtree={s}");
                 foreach (var e in cfg.Excludes) Console.WriteLine($"exclude={e}");
                 Console.WriteLine($"ui_autostart={AppConfig.GetUiAutostartCommand() ?? "(off)"}");
                 Console.WriteLine($"legacy_collector_autostart={(Registry.CurrentUser.OpenSubKey(AppConfig.RunKey)?.GetValue(AppConfig.RunValue) as string) ?? "(none)"}");
@@ -206,6 +220,16 @@ public static class Cli
                 cfg.UsageDetail = args[1] is "1" or "on" or "true";
                 cfg.Save();
                 Console.WriteLine($"usage_detail={(cfg.UsageDetail ? 1 : 0)}");
+                break;
+            case "--set-track-files":
+                cfg.TrackFiles = args[1] is "1" or "on" or "true";
+                cfg.Save();
+                Console.WriteLine($"track_files={(cfg.TrackFiles ? 1 : 0)}");
+                break;
+            case "--set-subtree":
+                cfg.SubtreeEnabled = args[1] is "1" or "on" or "true";
+                cfg.Save();
+                Console.WriteLine($"subtree_enabled={(cfg.SubtreeEnabled ? 1 : 0)}");
                 break;
             case "--set-db":
                 cfg.DbPath = args[1];

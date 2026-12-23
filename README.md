@@ -73,6 +73,7 @@ OpenCode (`opencode.json`) 예시:
 도구: `db_stats`, `lookup_folder`, `folder_detail`, `largest_folders`,
 `unknown_folders`, `stale_candidates`, `orphan_candidates`, `removed_programs`,
 `program_folders`, `search_folders`, `add_folder_note`(쓰기), `set_cleanup_action`(쓰기).
+C++ `home-db mcp` 는 추가로 `usage_report`, `folder_files`(opt-in 파일 추적 결과)를 제공한다.
 
 프로토콜 테스트: `python test_mcp.py`
 
@@ -92,6 +93,8 @@ OpenCode (`opencode.json`) 예시:
 | `tistory_posts` | (선택) 블로그 글과의 연결 기록 |
 | `folder_search` | FTS5 통합검색 (폴더명/경로/프로그램/메모) |
 | `program_seen_runs` / `folder_program_seen_runs` / `folder_seen_runs` | 스캔 스냅샷 이력 — 프로그램·폴더 삭제 시점 추적용 |
+| `files` | (opt-in, `--track-files`) 추적 subtree(기본 `%LOCALAPPDATA%\copilot`) 아래 개별 파일: 경로·크기·mtime·`is_present`·`scan_run_id` |
+| `program_file_usage` | (opt-in) 프로그램↔파일 사용 기록. `usage_detail` 이 켜져 있으면 `hits`/`last_seen_at` 갱신 |
 
 뷰: `v_folder_detail`, `v_unknown_folders`(AppData·dotfolder 중 연결이 약한 폴더),
 `v_largest_folders`, `v_stale_candidates`(180일+ 미수정 · 50MB+ · 미연결),
@@ -171,9 +174,12 @@ set HOME_DB=native\db\build\Release\home-db.exe
 %HOME_DB% scan --db data\home_folders.db                  # 전체 스캔
 %HOME_DB% scan --db data\home_folders.db --known-only     # 매핑만 적용
 %HOME_DB% scan --db data\home_folders.db --no-probe       # 사용중 판정(Restart Manager) 생략
+%HOME_DB% scan --db data\home_folders.db --track-files    # 개별 파일 추적(opt-in) 포함 스캔
+%HOME_DB% scan --db data\home_folders.db --no-subtree     # subtree 추적 끔 (기존 하위 행은 is_present=0)
 %HOME_DB% query stats --db data\home_folders.db
 %HOME_DB% query lookup Chrome --db data\home_folders.db
 %HOME_DB% query orphans --db data\home_folders.db
+%HOME_DB% query files --db data\home_folders.db "%LOCALAPPDATA%\copilot" --recursive --limit 20
 %HOME_DB% mcp --db data\home_folders.db                   # MCP stdio 서버
 ```
 
@@ -185,7 +191,7 @@ Python 도구(`scan.py`, `query.py`, `mcp_server.py`)와 같은 DB·같은 결�
 | 경로 | 스택 | 역할 |
 |---|---|---|
 | `native/core` | C++ (Win32, 의존성 없음) | 상주 수집기 `home-usage.exe`: ReadDirectoryChangesW 이벤트 구동, Restart Manager 귀속, **ETW Kernel-File 읽기 추적**(관리자/서비스에서만, `--no-etw` 로 끔), IDLE 우선순위+EcoQoS, winsqlite3.dll 사용 |
-| `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세, 휴지통 보내기, 트레이 아이콘(`--tray`), 설정 패널(예외 경로·서비스·트레이 자동 실행)·UI 자동 시작 설정 |
+| `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세(하위 폴더 트리 펼침/접기), 휴지통 보내기, 트레이 아이콘(`--tray`), 설정 패널(예외 경로·서비스·트레이 자동 실행·subtree/개별 파일 추적)·UI 자동 시작 설정. 앱 아이콘 `app.ico`(파일 돋보기)를 exe/창/트레이에 공통 사용 |
 
 빌드:
 
@@ -201,10 +207,21 @@ dotnet build native/ui -c Release
 db=C:\path\to\data\home_folders.db
 log=%LOCALAPPDATA%\home-folders-db\home-usage.log
 usage_detail=0
+subtree_enabled=1
+track_files=0
 exclude=C:\Windows\Temp
 ```
 
 - `exclude=` 는 반복 가능. 하나도 없으면 `%TEMP%`, `%TMP%`, `C:\Windows\Temp` 가 기본 제외된다.
+- `subtree_enabled=1`(기본)이면 `%LOCALAPPDATA%\copilot` 아래 **모든 하위 폴더**를 재귀 추적해
+  `root_type='subtree'` 행으로 저장하고, 루트 폴더의 프로그램(Copilot 등)을 `parent_inherit`
+  (신뢰도 상한 65)로 상속한다. UI 목록에서는 `▸/▾` 트리로 표시된다.
+  `subtree=<절대경로>` 를 반복하면 기본 대신 그 경로들을 추적한다(수집기 서비스는 LocalSystem
+  이라 `%LOCALAPPDATA%` 환경변수가 시스템 프로필로 펼쳐지므로 절대경로를 쓴다).
+- `track_files=0`(기본, opt-in)을 `1` 로 켜면 subtree 아래 **개별 파일** 행(`files`)과
+  프로그램↔파일 사용 기록(`program_file_usage`)을 저장한다. UI 설정 패널의 체크박스 또는
+  `home-cleanup-ui.exe --set-subtree on|off`, `--set-track-files on|off` 로 바꿀 수 있다.
+  바뀐 값은 다음 스캔·수집기 재시작부터 적용된다.
 - 트레이 UI 자동 시작은 UI 설정 패널의 "로그온 시 트레이 아이콘 자동 실행" 또는
   `home-cleanup-ui.exe --set-ui-autostart on` 으로 `HKCU\...\Run\HomeCleanupUi` 에
   `"home-cleanup-ui.exe" --tray` 를 등록한다(끄기는 `off`).

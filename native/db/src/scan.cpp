@@ -4,6 +4,7 @@
 #include <tlhelp32.h>
 
 #include <map>
+#include <memory>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -342,6 +343,10 @@ std::wstring exe_of_pid(DWORD pid) {
 struct ScanOptions {
     std::wstring db_path = L"data\\home_folders.db";
     bool no_home = false, quick = false, known_only = false, usage_detail = false, no_probe = false;
+    // 하위 폴더 트리 추적(기본: %LOCALAPPDATA%\copilot 아래 모든 디렉터리)
+    bool subtree_enabled = true;
+    bool track_files = false; // opt-in: subtree 아래 개별 파일 행/사용 기록 저장
+    std::vector<std::wstring> subtrees;
     std::wstring mappings = L"known_mappings.json";
     std::wstring local_mappings = L"known_mappings_local.json";
 };
@@ -385,8 +390,265 @@ bool read_ini(const std::wstring &path, ScanOptions &opt) {
         if (key == L"db") opt.db_path = expand_env(val);
         else if (key == L"mappings") opt.mappings = expand_env(val);
         else if (key == L"local_mappings") opt.local_mappings = expand_env(val);
+        else if (key == L"subtree_enabled") opt.subtree_enabled = (val == L"1" || lower_w(val) == L"true");
+        else if (key == L"track_files") opt.track_files = (val == L"1" || lower_w(val) == L"true");
+        else if (key == L"subtree") opt.subtrees.push_back(expand_env(val));
     }
     return true;
+}
+
+// subtree 경로 정규화: 환경변수 확장, 후행 슬래시 제거, 원래 표기(대소문자) 보존
+std::wstring clean_dir_path(const std::wstring &raw) {
+    std::wstring s = trim_w(expand_env(raw));
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    std::replace(s.begin(), s.end(), L'/', L'\\');
+    return s;
+}
+
+// ------------------------------------------------------------------ 하위 폴더 트리 스캔
+// 지정한 subtree 루트(기본 %LOCALAPPDATA%\copilot) 아래의 모든 디렉터리를
+// 한 번의 재귀 순회로 훑어 각 디렉터리의 재귀 통계(용량/파일 수/하위 폴더 수)를
+// bottom-up 으로 집계한다. reparse point(심볼릭 링크/정션)는 따라가지 않는다.
+constexpr int SUBTREE_MAX_DEPTH = 64;
+
+struct SubtreeFile {
+    std::wstring path, name;
+    long long size = 0;
+    std::string mtime;
+};
+
+struct SubtreeDir {
+    std::wstring path, name, parent_path;
+    FolderStats stats;
+    std::vector<SubtreeFile> direct_files; // track_files=1 일 때만 채운다
+    std::vector<std::unique_ptr<SubtreeDir>> children;
+};
+
+bool collect_direct_files(const std::wstring &dir, std::vector<SubtreeFile> &out) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        SubtreeFile f;
+        f.name = fd.cFileName;
+        f.path = dir + L"\\" + fd.cFileName;
+        f.size = ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        FILETIME ft = fd.ftLastWriteTime;
+        f.mtime = filetime_to_local_iso(ft);
+        out.push_back(std::move(f));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return true;
+}
+
+std::unique_ptr<SubtreeDir> scan_tree_dir(const std::wstring &dir, const std::wstring &name,
+                                          const std::wstring &parent_path, bool track_files, int depth) {
+    auto node = std::make_unique<SubtreeDir>();
+    node->path = dir;
+    node->name = name;
+    node->parent_path = parent_path;
+    bool has_new = false, has_old = false;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (fd.dwFileAttributes & REPARSE) continue;
+                if (depth + 1 > SUBTREE_MAX_DEPTH) continue;
+                std::wstring cname = fd.cFileName;
+                std::wstring cpath = dir + L"\\" + cname;
+                auto child = scan_tree_dir(cpath, cname, dir, track_files, depth + 1);
+                if (!child) continue;
+                // 자식의 재귀 통계를 부모에 합산
+                node->stats.size += child->stats.size;
+                node->stats.files += child->stats.files;
+                node->stats.dirs += 1 + child->stats.dirs;
+                if (!child->stats.newest.empty() &&
+                    (node->stats.newest.empty() || child->stats.newest > node->stats.newest))
+                    node->stats.newest = child->stats.newest;
+                if (!child->stats.oldest.empty() &&
+                    (node->stats.oldest.empty() || child->stats.oldest < node->stats.oldest))
+                    node->stats.oldest = child->stats.oldest;
+                for (auto &[k, v] : child->stats.exts) node->stats.exts[k] += v;
+                for (auto &s : child->stats.samples) {
+                    if (node->stats.samples.size() >= 40) break;
+                    node->stats.samples.push_back(s);
+                }
+                node->children.push_back(std::move(child));
+            } else {
+                long long sz = ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                node->stats.size += sz;
+                node->stats.files++;
+                std::string mt = filetime_to_local_iso(fd.ftLastWriteTime);
+                if (!mt.empty()) {
+                    if (!has_new || mt > node->stats.newest) { node->stats.newest = mt; has_new = true; }
+                    if (!has_old || mt < node->stats.oldest) { node->stats.oldest = mt; has_old = true; }
+                }
+                std::wstring fname = fd.cFileName;
+                size_t dot = fname.find_last_of(L'.');
+                if (dot != std::wstring::npos && dot + 1 < fname.size())
+                    node->stats.exts[utf8_from_w(lower_w(fname.substr(dot)))]++;
+                if (node->stats.samples.size() < 20) node->stats.samples.push_back(utf8_from_w(fname));
+                if (track_files) {
+                    SubtreeFile f;
+                    f.name = fname;
+                    f.path = dir + L"\\" + fname;
+                    f.size = sz;
+                    f.mtime = mt;
+                    node->direct_files.push_back(std::move(f));
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    // 자식은 이름순으로 고정 (UI 트리 순서는 UI에서 크기순으로 다시 정렬)
+    std::sort(node->children.begin(), node->children.end(), [](const auto &a, const auto &b) {
+        return lower_w(a->name) < lower_w(b->name);
+    });
+    return node;
+}
+
+void persist_subtree_node(Sqlite &db, SubtreeDir &node, long long inherit_pid, int inherit_conf,
+                          const std::wstring &root_name, const std::string &ts, long long run_id,
+                          bool track_files, std::set<std::wstring> &seen_paths,
+                          long long &folders_written, long long &files_written) {
+    std::string kind = classify_kind(node.name, "appdata_local", true);
+    std::string action = classify_action(kind, "subtree", false, node.stats.newest, node.stats.size);
+    long long fid = upsert_folder(db, node.path, node.name, "subtree", node.stats, kind, action, ts, run_id, false);
+    if (fid <= 0) return;
+    {
+        Stmt up(db, "UPDATE folders SET parent_path=?, folder_kind=?, cleanup_action=?, in_use_now=0, in_use_by=NULL WHERE id=?");
+        std::wstring parent = node.parent_path;
+        up.text(1, utf8_from_w(parent)).text(2, kind).text(3, action).i64(4, fid);
+        up.done();
+    }
+    {
+        Stmt del(db, "DELETE FROM folder_programs WHERE folder_id=?");
+        del.i64(1, fid);
+        del.done();
+    }
+    if (inherit_pid > 0)
+        link(db, fid, inherit_pid, inherit_conf, "parent_inherit",
+             "subtree " + utf8_from_w(root_name) + " parent=" + utf8_from_w(node.parent_path), ts);
+    seen_paths.insert(lower_w(node.path));
+    folders_written++;
+
+    if (track_files) {
+        for (auto &f : node.direct_files) {
+            Stmt ins(db,
+                     "INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at,scan_run_id)"
+                     " VALUES(?,?,?,?,?,1,?,?,?) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id,"
+                     " name=excluded.name,size_bytes=excluded.size_bytes,mtime=excluded.mtime,is_present=1,"
+                     " last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id");
+            ins.i64(1, fid).text(2, utf8_from_w(f.path)).text(3, utf8_from_w(f.name)).i64(4, f.size)
+               .text(5, f.mtime).text(6, ts).text(7, ts).i64(8, run_id);
+            ins.done();
+            files_written++;
+        }
+    }
+    for (auto &ch : node.children)
+        persist_subtree_node(db, *ch, inherit_pid, inherit_conf, root_name, ts, run_id, track_files,
+                             seen_paths, folders_written, files_written);
+}
+
+void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, long long run_id,
+                   std::set<std::wstring> &seen_paths) {
+    if (!opt.subtree_enabled) {
+        logf("[subtree] disabled");
+        return;
+    }
+    if (opt.subtrees.empty()) return;
+    bool tx = db.run("BEGIN IMMEDIATE;");
+    long long folders_written = 0, files_written = 0;
+    for (auto &raw : opt.subtrees) {
+        std::wstring root = clean_dir_path(raw);
+        if (root.empty()) continue;
+        std::wstring root_low = lower_w(root);
+        std::wstring root_name = root.substr(root.find_last_of(L'\\') + 1);
+        DWORD attr = GetFileAttributesW(root.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & REPARSE)) {
+            logf("[subtree] skip (not found or reparse): %ls", root.c_str());
+            continue;
+        }
+        long long root_fid = 0, root_pid = -1;
+        int root_conf = 65;
+        {
+            Stmt sel(db, "SELECT id FROM folders WHERE lower(path)=lower(?) LIMIT 1");
+            sel.text(1, utf8_from_w(root));
+            if (sel.step()) root_fid = sel.col_i64(0);
+        }
+        if (root_fid <= 0) {
+            // 일반 스캔 루트 밖의 임의 subtree 라면 루트 행도 만든다
+            FolderInfo ri = scan_folder(root);
+            if (opt.no_probe) ri.probe_files.clear();
+            root_fid = upsert_folder(db, root, root_name, "subtree_root", ri, "program_data", "review", ts, run_id, false);
+            if (root_fid > 0) folders_written++;
+            logf("[subtree] created root row %ls id=%lld", root.c_str(), root_fid);
+        }
+        if (root_fid <= 0) continue;
+        seen_paths.insert(root_low);
+        {
+            Stmt sel(db, "SELECT program_id, confidence FROM folder_programs WHERE folder_id=?"
+                         " ORDER BY confidence DESC, program_id LIMIT 1");
+            sel.i64(1, root_fid);
+            if (sel.step()) {
+                root_pid = sel.col_i64(0);
+                root_conf = (int)sel.col_i64(1);
+            }
+        }
+        int inherit_conf = root_pid > 0 ? (std::min)(root_conf, 65) : 65;
+        logf("[subtree] %ls (root_id=%lld, inherit_program=%lld)", root.c_str(), root_fid, root_pid);
+
+        // 루트 바로 아래 개별 파일 (track_files=1 일 때만)
+        if (opt.track_files) {
+            std::vector<SubtreeFile> direct;
+            collect_direct_files(root, direct);
+            for (auto &f : direct) {
+                Stmt ins(db,
+                         "INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at,scan_run_id)"
+                         " VALUES(?,?,?,?,?,1,?,?,?) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id,"
+                         " name=excluded.name,size_bytes=excluded.size_bytes,mtime=excluded.mtime,is_present=1,"
+                         " last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id");
+                ins.i64(1, root_fid).text(2, utf8_from_w(f.path)).text(3, utf8_from_w(f.name)).i64(4, f.size)
+                   .text(5, f.mtime).text(6, ts).text(7, ts).i64(8, run_id);
+                ins.done();
+                files_written++;
+            }
+        }
+        // 루트의 직계 하위 디렉터리
+        std::vector<std::pair<std::wstring, std::wstring>> children; // name, path
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+                if (fd.dwFileAttributes & REPARSE) continue;
+                std::wstring cname = fd.cFileName;
+                children.push_back({cname, root + L"\\" + cname});
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        std::sort(children.begin(), children.end(),
+                  [](const auto &a, const auto &b) { return lower_w(a.first) < lower_w(b.first); });
+        for (auto &[cname, cpath] : children) {
+            auto node = scan_tree_dir(cpath, cname, root, opt.track_files, 0);
+            if (!node) continue;
+            persist_subtree_node(db, *node, root_pid, inherit_conf, root_name, ts, run_id, opt.track_files,
+                                 seen_paths, folders_written, files_written);
+        }
+    }
+    if (opt.track_files) {
+        // 이번 스캔에서 보지 못한 파일은 사라진 것으로 표시 (기록/사용 통계는 보존)
+        Stmt up(db, "UPDATE files SET is_present=0 WHERE is_present=1 AND (scan_run_id IS NULL OR scan_run_id<>?)");
+        up.i64(1, run_id);
+        up.done();
+    }
+    if (tx) db.run("COMMIT;");
+    logf("[subtree] folders=%lld files=%lld track_files=%s", folders_written, files_written,
+         opt.track_files ? "on" : "off");
 }
 
 } // namespace
@@ -457,14 +719,24 @@ int cmd_scan(int argc, wchar_t **argv) {
         else if (a == L"--known-only") opt.known_only = true;
         else if (a == L"--usage-detail") opt.usage_detail = true;
         else if (a == L"--no-probe") opt.no_probe = true;
+        else if (a == L"--no-subtree") opt.subtree_enabled = false;
+        else if (a == L"--track-files") opt.track_files = true;
+        else if (a == L"--no-track-files") opt.track_files = false;
+        else if (a == L"--subtree") opt.subtrees.push_back(next());
         else if (a == L"--mappings") opt.mappings = next();
         else if (a == L"--local-mappings") opt.local_mappings = next();
         else if (a == L"--config") ++i;
         else if (a == L"--help" || a == L"-h") {
             std::wprintf(L"home-db scan [--db db] [--no-home] [--quick] [--known-only] [--usage-detail] "
+                         L"[--no-probe] [--no-subtree] [--subtree dir] [--track-files] [--no-track-files] "
                          L"[--mappings json] [--local-mappings json] [--config ini]\n");
             return 0;
         }
+    }
+    // 기본 추적 subtree: %LOCALAPPDATA%\copilot (ini 에 subtree= 가 있으면 그 목록 사용)
+    if (opt.subtree_enabled && opt.subtrees.empty()) {
+        std::wstring local = env_w(L"LOCALAPPDATA");
+        if (!local.empty()) opt.subtrees.push_back(local + L"\\copilot");
     }
 
     std::wstring schema_path = L"schema.sql";
@@ -854,6 +1126,9 @@ int cmd_scan(int argc, wchar_t **argv) {
             }
         }
     }
+
+    // 지정 subtree(기본 AppData\Local\copilot) 아래 모든 하위 폴더를 별도 행으로 추적
+    scan_subtrees(db, opt, ts, run_id, seen_paths);
 
     // 사라진 폴더 표시
     {

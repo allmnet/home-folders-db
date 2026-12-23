@@ -138,4 +138,26 @@ ETW 또는 Sysmon을 쓰고 소비·집계만 우리 코드로 한다. 다만 �
 - 수집은 대상 루트(`%USERPROFILE%`) 아래 이벤트만, 민감 경로(`.ssh`, `.azure` 등)는 필터 제외
 - 이벤트 버퍼는 작게, 집계는 메모리 dict → N초마다 한 번만 SQLite flush (WAL 모드)
 - 컬렉터 자기 자신의 IO는 무시
-- 프라이버시: 전체 파일명 대신 폴더 단위로 집계하고 로컬에만 저장한다
+- 프라이버시: 기본은 전체 파일명 대신 폴더 단위로 집계하고 로컬에만 저장한다
+  (개별 파일 추적을 opt-in 으로 켰을 때만 파일 경로/이름을 저장)
+
+## Subtree 전체 추적과 opt-in 개별 파일 추적
+
+기본 스캔은 Home·AppData 1단계 폴더만 행으로 만들지만, `subtree_enabled=1`(기본)이면
+`%LOCALAPPDATA%\copilot` 아래 **모든 하위 디렉터리**를 재귀적으로(정션/reparse point 제외,
+깊이 64 제한) 훑어 `root_type='subtree'` 행으로 저장한다. 각 행에는 `parent_path` 가 있어
+UI 에서 부모-자식 트리로 들여쓰기·펼침/접기가 되고, 루트 폴더의 프로그램 연결을
+`parent_inherit`(신뢰도 ≤ 65)로 상속한다. 크기는 하위 폴더 합을 bottom-up 으로 집계하므로
+전체 합계 계산 시 최상위 행만 더해야 중복이 없다.
+
+개별 파일 추적은 기본 꺼짐(opt-in)이며 `track_files=1` 또는 `scan --track-files` 로 켠다:
+
+- 스캔: subtree 아래 각 파일을 `files`(folder_id, path UNIQUE, name, size_bytes, mtime,
+  is_present, first_seen_at, last_seen_at, scan_run_id)에 UPSERT 하고, 이번 `scan_run_id`
+  에서 보지 못한 파일은 `is_present=0` 으로 표시(이력은 보존)한다.
+- 수집기: ETW 읽기 이벤트와 프로세스 귀속 쓰기가 추적 subtree 안 파일이면
+  `ensure_file` 로 파일 행 id 를 캐시(최대 8192)해 두고 `program_file_usage`(program_id,
+  file_id, first_seen_at, last_seen_at, hits)에 UPSERT 한다. `usage_detail=0` 이면 최초 관찰만,
+  `1` 이면 마지막 사용 시각과 HIT 수를 갱신한다.
+- 조회: `home-db query files --id <folder_id> | <path> [--recursive] [--limit N]`,
+  MCP `folder_files`, UI 상세 패널(선택 폴더의 파일 수·용량·사용 기록 요약).

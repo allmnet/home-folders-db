@@ -20,6 +20,7 @@ const char *TOOLS_JSON = R"JSON([
  {"name":"search_folders","description":"폴더명/경로/프로그램/메모 통합검색","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","default":30}},"required":["query"]}},
  {"name":"folder_history","description":"폴더 존재 이력: 어느 스캔에 있었는지, 삭제됐다면 마지막/처음 없어진 스캔 구간","inputSchema":{"type":"object","properties":{"folder_id":{"type":"integer"},"text":{"type":"string"}}}},
  {"name":"usage_report","description":"프로그램↔폴더 사용 관찰: 최초/마지막 사용 시각, HIT 수 (--usage-detail 로 기록된 경우)","inputSchema":{"type":"object","properties":{"sort":{"type":"string","enum":["last","hits","first"],"default":"last"},"limit":{"type":"integer","default":50},"program_name":{"type":"string"}}}},
+ {"name":"folder_files","description":"(track_files=1 opt-in 스캔 결과) 폴더 아래 개별 파일과 프로그램별 사용 기록(used_by)","inputSchema":{"type":"object","properties":{"folder_id":{"type":"integer"},"path":{"type":"string"},"limit":{"type":"integer","default":100},"recursive":{"type":"integer","default":0}}}},
  {"name":"add_folder_note","description":"(쓰기) 폴더에 대한 조사 결과를 메모로 기록한다. 파일은 지우지 않는다.","inputSchema":{"type":"object","properties":{"folder_id":{"type":"integer"},"note":{"type":"string"},"source":{"type":"string","default":"ai"}},"required":["folder_id","note"]}},
  {"name":"set_cleanup_action","description":"(쓰기) 폴더 정리 권고를 바꾼다","inputSchema":{"type":"object","properties":{"folder_id":{"type":"integer"},"action":{"type":"string","enum":["keep","review","cache_candidate","stale_candidate","do_not_delete"]}},"required":["folder_id","action"]}}
 ])JSON";

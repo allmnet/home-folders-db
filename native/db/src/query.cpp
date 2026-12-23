@@ -340,6 +340,12 @@ Json q_stats(Sqlite &db) {
         }
     }
     o["by_root"] = Json(by_root);
+    try {
+        o["tracked_files"] = Json(scalar_i64(db, "SELECT count(*) FROM files WHERE is_present=1"));
+        o["tracked_files_missing"] = Json(scalar_i64(db, "SELECT count(*) FROM files WHERE is_present=0"));
+        o["tracked_file_usage"] = Json(scalar_i64(db, "SELECT count(*) FROM program_file_usage"));
+    } catch (...) {
+    }
     {
         Stmt st(db, "SELECT * FROM scan_runs ORDER BY id DESC LIMIT 1");
         o["last_scan"] = st.step() ? row_json(db, st) : Json();
@@ -603,6 +609,53 @@ Json q_history(Sqlite &db, long long folder_id, const std::string &text) {
     return info;
 }
 
+// 개별 파일 추적(opt-in, track_files=1) 결과: 폴더 아래 파일과 프로그램별 사용 기록
+Json q_files(Sqlite &db, long long folder_id, const std::string &path, int limit, bool recursive) {
+    try {
+        long long fid = folder_id;
+        std::string folder_path;
+        if (fid > 0) {
+            Stmt st(db, "SELECT path FROM folders WHERE id=?");
+            st.i64(1, fid);
+            if (st.step()) folder_path = st.col_text(0);
+        }
+        if (fid <= 0 && !path.empty()) {
+            Stmt st(db, "SELECT id, path FROM folders WHERE lower(path)=lower(?)");
+            st.text(1, path);
+            if (st.step()) { fid = st.col_i64(0); folder_path = st.col_text(1); }
+            if (fid <= 0) {
+                Stmt st2(db, "SELECT id, path FROM folders WHERE path LIKE ? ORDER BY length(path) LIMIT 1");
+                st2.text(1, "%" + path + "%");
+                if (st2.step()) { fid = st2.col_i64(0); folder_path = st2.col_text(1); }
+            }
+        }
+        if (fid <= 0) {
+            Json::Object e;
+            e["error"] = Json("folder not found");
+            return Json(e);
+        }
+        std::string sql =
+            "SELECT fi.id AS file_id, fi.path, fi.name, fi.size_bytes, fi.mtime, fi.is_present,"
+            " fi.first_seen_at, fi.last_seen_at,"
+            " (SELECT group_concat(p.name || ' (x' || u.hits || ', ' || COALESCE(u.last_seen_at, u.first_seen_at) || ')', ', ')"
+            "    FROM program_file_usage u JOIN programs p ON p.id=u.program_id WHERE u.file_id=fi.id) AS used_by"
+            " FROM files fi WHERE ";
+        if (recursive && !folder_path.empty()) sql += "fi.folder_id=? OR fi.path LIKE ?";
+        else sql += "fi.folder_id=?";
+        sql += " ORDER BY fi.size_bytes DESC, fi.path LIMIT " + std::to_string(limit > 0 ? limit : 100);
+        std::vector<Json> out;
+        Stmt st(db, sql);
+        st.i64(1, fid);
+        if (recursive && !folder_path.empty()) st.text(2, folder_path + "\\%");
+        while (st.step()) out.push_back(row_json(db, st));
+        return Json(out);
+    } catch (const std::exception &e) {
+        Json::Object o;
+        o["error"] = Json(std::string("files table not available (run scan with track_files=1): ") + e.what());
+        return Json(o);
+    }
+}
+
 Json q_usage(Sqlite &db, const std::string &sort, int limit, const std::string &program) {
     std::string order;
     if (sort == "last") order = "u.last_seen_at IS NULL, u.last_seen_at DESC, u.first_seen_at DESC";
@@ -649,6 +702,9 @@ Json query_tool(Sqlite &db, const std::string &name, const Json &args) {
     if (name == "folder_history") return q_history(db, args.get_int("folder_id", 0), args.get_str("text"));
     if (name == "usage_report")
         return q_usage(db, args.get_str("sort", "last"), (int)args.get_int("limit", 50), args.get_str("program_name"));
+    if (name == "folder_files")
+        return q_files(db, args.get_int("folder_id", 0), args.get_str("path"), (int)args.get_int("limit", 100),
+                       args.get_int("recursive", 0) != 0);
     if (name == "add_folder_note") {
         long long fid = args.get_int("folder_id", 0);
         std::string note = args.get_str("note");
@@ -695,7 +751,8 @@ int cmd_query(int argc, wchar_t **argv) {
                       L"home-db query <cmd> ...\n"
                       L"  stats | lookup <text> | detail [--id N] [path] | largest [--limit N] [--root R]\n"
                       L"  unknown [--limit N] [--min-mb N] | stale [--limit N] | program <name>\n"
-                      L"  search <query> | orphans [--min-mb N] | removed | history <text> | usage [--sort last|hits|first]\n");
+                      L"  search <query> | orphans [--min-mb N] | removed | history <text> | usage [--sort last|hits|first]\n"
+                      L"  files [--id N | path] [--limit N] [--recursive]   (track_files=1 스캔 결과)\n");
         return 2;
     }
     std::wstring db_path = env_w(L"LOCALAPPDATA") + L"\\home-folders-db\\home_folders.db";
@@ -774,6 +831,10 @@ int cmd_query(int argc, wchar_t **argv) {
             result = q_usage(db, utf8_from_w(find_opt(L"--sort", L"last")),
                              (int)_wtoi(find_opt(L"--limit", L"50").c_str()),
                              utf8_from_w(find_opt(L"--program", L"")));
+        } else if (sub == L"files") {
+            result = q_files(db, _wtoi(find_opt(L"--id", L"0").c_str()),
+                             utf8_from_w(cleaned.empty() ? L"" : cleaned[0]),
+                             (int)_wtoi(find_opt(L"--limit", L"100").c_str()), has_opt(L"--recursive"));
         } else {
             logf("unknown query command");
             return 2;

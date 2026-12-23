@@ -155,6 +155,32 @@ CREATE TABLE IF NOT EXISTS program_folder_usage (
     PRIMARY KEY (program_id, folder_id)
 );
 
+-- ---------------------------------------------------------------- 개별 파일 추적 (opt-in)
+-- 기본은 폴더 단위 집계만 저장한다. `track_files=1` (UI 토글)일 때만
+-- 추적 subtree(기본: %LOCALAPPDATA%\copilot) 아래의 개별 파일과 사용 기록을 저장한다.
+CREATE TABLE IF NOT EXISTS files (
+    id            INTEGER PRIMARY KEY,
+    folder_id     INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    path          TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name          TEXT NOT NULL,
+    size_bytes    INTEGER NOT NULL DEFAULT 0,
+    mtime         TEXT,
+    is_present    INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL,
+    scan_run_id   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id, is_present);
+
+CREATE TABLE IF NOT EXISTS program_file_usage (
+    program_id    INTEGER NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+    file_id       INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT,
+    hits          INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (program_id, file_id)
+);
+
 -- 스캔 시 계산한 삭제 후보 판정 캐시 (UI/CLI가 같은 결과를 조회하도록)
 CREATE TABLE IF NOT EXISTS folder_flags (
     folder_id   INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,

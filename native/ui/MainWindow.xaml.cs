@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -9,12 +10,17 @@ using System.Windows.Controls;
 
 namespace HomeCleanupUi;
 
-public class FolderItem
+public class FolderItem : INotifyPropertyChanged
 {
+    private bool _isExpanded;
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void Raise(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
     public long Id { get; init; }
     public string Path { get; init; } = "";
     public string Name { get; init; } = "";
     public string RootType { get; init; } = "";
+    public string ParentPath { get; init; } = "";
     public long SizeBytes { get; init; }
     public string? BestProgram { get; init; }
     public long? BestConfidence { get; init; }
@@ -30,6 +36,28 @@ public class FolderItem
     public string? OrphanReasons { get; init; }
     public bool HasDetailUsage { get; init; } // last_seen_at (detail 기록)이 있는가
 
+    // 트리 표시용 (LoadData 에서 채운다)
+    public List<FolderItem> Children { get; } = new();
+    public int Depth { get; set; }
+    public string SubtreeRootName { get; set; } = "";
+    public string SubtreeRootPath { get; set; } = "";
+    public bool HasChildren => Children.Count > 0;
+    public bool IsExpanded
+    {
+        get => _isExpanded;
+        set
+        {
+            if (_isExpanded == value) return;
+            _isExpanded = value;
+            Raise(nameof(IsExpanded));
+            Raise(nameof(ExpandGlyph));
+        }
+    }
+    public string ExpandGlyph => IsExpanded ? "▾" : "▸";
+    public Visibility ToggleVisibility => HasChildren ? Visibility.Visible : Visibility.Hidden;
+    public Thickness IndentMargin => new(Depth * 14, 0, 0, 0);
+    public FontWeight NameFontWeight => HasChildren ? FontWeights.SemiBold : FontWeights.Normal;
+
     public string SizeHuman => Human(SizeBytes);
 
     private static readonly string HomeDir =
@@ -41,12 +69,18 @@ public class FolderItem
         get
         {
             string p = Path;
+            // 추적 subtree(예: copilot) 하위는 루트 기준 상대 경로로 보여준다
+            if (RootType == "subtree" && SubtreeRootPath.Length > 0 &&
+                p.StartsWith(SubtreeRootPath + "\\", StringComparison.OrdinalIgnoreCase))
+                return $"[{SubtreeRootName} 하위] " + p.Substring(SubtreeRootPath.Length + 1);
             string label = RootType switch
             {
                 "appdata_local" => "[Local] ",
                 "appdata_roaming" => "[Roaming] ",
                 "appdata_locallow" => "[LocalLow] ",
                 "home" or "home_subdir" or "home_dot_subdir" => "[Home] ",
+                "subtree" => "[하위] ",
+                "subtree_root" => "[하위 트리] ",
                 _ => "",
             };
             if (p.StartsWith(HomeDir, StringComparison.OrdinalIgnoreCase))
@@ -55,12 +89,13 @@ public class FolderItem
         }
     }
 
-    // 이름만으로는 구분이 안 되는 하위 폴더(target, cache 등)는 부모 폴더명을 함께 보여준다
+    // 트리에서는 들여쓰기로 부모-자식을 구분하므로 이름만 보여준다.
+    // (부모 행이 없는 최상위 home_subdir/home_dot_subdir 만 부모 폴더명을 함께 표시)
     public string DisplayName
     {
         get
         {
-            if (RootType is not ("home_subdir" or "home_dot_subdir")) return Name;
+            if (Depth > 0 || RootType is not ("home_subdir" or "home_dot_subdir")) return Name;
             var parts = Path.Split('\\', StringSplitOptions.RemoveEmptyEntries);
             return parts.Length >= 2 ? $"{parts[^2]}\\{parts[^1]}" : Name;
         }
@@ -123,10 +158,13 @@ public partial class MainWindow : Window
 
     private readonly ObservableCollection<FolderItem> _view = new();
     private List<FolderItem> _all = new();
+    private readonly List<FolderItem> _roots = new();
+    private readonly Dictionary<string, bool> _expandState = new(StringComparer.OrdinalIgnoreCase); // 사용자가 펼침/접기 한 상태
     private long _totalDedupBytes; // 전체 합계(부모 안에 포함된 자식 폴더 크기는 제외)
     private string _dbPath = "";
     private bool _ready; // XAML 초기화 중 이벤트가 먼저 오는 것을 막는다
     private System.Windows.Forms.NotifyIcon? _tray;
+    private System.Drawing.Icon? _trayIcon;
     private System.Windows.Forms.ToolStripMenuItem? _collectorItem;
     private bool _reallyExit;
     private bool _svcInitial;
@@ -193,10 +231,11 @@ public partial class MainWindow : Window
     // ------------------------------------------------------------------ 트레이 아이콘 + 메뉴
     private void InitTray()
     {
+        _trayIcon = LoadAppIcon();
         _tray = new System.Windows.Forms.NotifyIcon
         {
             Text = "Home Cleanup",
-            Icon = MakeTrayIcon(),
+            Icon = _trayIcon,
             Visible = true,
         };
         var menu = new System.Windows.Forms.ContextMenuStrip();
@@ -218,32 +257,23 @@ public partial class MainWindow : Window
         UpdateCollectorMenu();
     }
 
-    // 파일 돋보기 아이콘을 런타임에 그린다 (별도 ico 자산 불필요)
-    private static System.Drawing.Icon MakeTrayIcon()
+    // 앱 아이콘(app.ico, 포함 리소스)을 트레이/창 아이콘과 동일하게 사용한다
+    private static System.Drawing.Icon LoadAppIcon()
     {
-        using var bmp = new System.Drawing.Bitmap(32, 32);
-        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        try
         {
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.Clear(System.Drawing.Color.Transparent);
-            using var page = new System.Drawing.SolidBrush(System.Drawing.Color.White);
-            using var docPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(60, 90, 160), 2f);
-            g.FillRectangle(page, 4, 3, 15, 19);
-            g.DrawRectangle(docPen, 4, 3, 15, 19);
-            for (int i = 0; i < 3; i++) g.DrawLine(docPen, 7, 9 + i * 4, 16, 9 + i * 4);
-            using var lens = new System.Drawing.Pen(System.Drawing.Color.FromArgb(200, 40, 40), 2.8f);
-            g.DrawEllipse(lens, 14, 12, 12, 12);
-            g.DrawLine(lens, 24, 21, 30, 27);
+            var res = System.Windows.Application.GetResourceStream(new Uri("pack://application:,,,/app.ico"));
+            if (res != null)
+                using (var s = res.Stream)
+                using (var tmp = new System.Drawing.Icon(s, new System.Drawing.Size(32, 32)))
+                    return (System.Drawing.Icon)tmp.Clone();
         }
-        IntPtr h = bmp.GetHicon();
-        using var tmp = System.Drawing.Icon.FromHandle(h);
-        var icon = (System.Drawing.Icon)tmp.Clone();
-        DestroyIcon(h);
-        return icon;
+        catch
+        {
+            // 리소스가 없으면 기본 아이콘으로 폴백
+        }
+        return System.Drawing.SystemIcons.Application;
     }
-
-    [DllImport("user32.dll")]
-    private static extern bool DestroyIcon(IntPtr hIcon);
 
     private void UpdateCollectorMenu()
     {
@@ -344,6 +374,9 @@ public partial class MainWindow : Window
     {
         _reallyExit = true;
         _tray?.Dispose();
+        _tray = null;
+        _trayIcon?.Dispose();
+        _trayIcon = null;
         System.Windows.Application.Current.Shutdown();
     }
 
@@ -372,6 +405,9 @@ public partial class MainWindow : Window
             return;
         }
         _tray?.Dispose();
+        _tray = null;
+        _trayIcon?.Dispose();
+        _trayIcon = null;
         base.OnClosing(e);
     }
 
@@ -397,6 +433,8 @@ public partial class MainWindow : Window
         LbExcludes.Items.Clear();
         foreach (var ex in cfg.Excludes) LbExcludes.Items.Add(ex);
         CbUsageDetail.IsChecked = cfg.UsageDetail;
+        CbSubtree.IsChecked = cfg.SubtreeEnabled;
+        CbTrackFiles.IsChecked = cfg.TrackFiles;
         CbService.IsChecked = _svcInitial = ServiceControl.Exists();
         CbTrayAutostart.IsChecked = AppConfig.IsUiAutostartEnabled;
         RefreshServiceUi();
@@ -432,8 +470,11 @@ public partial class MainWindow : Window
         try
         {
             var cfg = AppConfig.Load();
+            bool oldSubtree = cfg.SubtreeEnabled, oldTrackFiles = cfg.TrackFiles;
             cfg.DbPath = _dbPath;
             cfg.UsageDetail = CbUsageDetail.IsChecked == true;
+            cfg.SubtreeEnabled = CbSubtree.IsChecked == true;
+            cfg.TrackFiles = CbTrackFiles.IsChecked == true;
             cfg.Excludes.Clear();
             foreach (var item in LbExcludes.Items) cfg.Excludes.Add(item?.ToString() ?? "");
             cfg.Save();
@@ -448,8 +489,11 @@ public partial class MainWindow : Window
                 if (!trayOn) { trayOn = true; turnedOn = true; CbTrayAutostart.IsChecked = true; }
             }
             AppConfig.SetUiAutostart(trayOn);
-            string status = $"저장됨 · 예외 {cfg.Excludes.Count}개 · 트레이 자동 실행 {(trayOn ? "ON" : "OFF")}";
+            string status = $"저장됨 · 예외 {cfg.Excludes.Count}개 · 트레이 자동 실행 {(trayOn ? "ON" : "OFF")}" +
+                            $" · 하위 트리 {(cfg.SubtreeEnabled ? "ON" : "OFF")} · 파일 추적 {(cfg.TrackFiles ? "ON" : "OFF")}";
             if (turnedOn) status += " (서비스 켜짐으로 자동 등록)";
+            if (oldSubtree != cfg.SubtreeEnabled || oldTrackFiles != cfg.TrackFiles)
+                status += " · 다음 스캔·수집기 재시작 후 적용";
 
             // MCP 활성화 토글: 켜면 OpenCode 설정에 등록되어 바로 사용 가능
             if (CbMcp.IsChecked != _mcpInitial)
@@ -506,9 +550,10 @@ public partial class MainWindow : Window
     private void LoadData()
     {
         _all = new List<FolderItem>();
+        _roots.Clear();
         if (!File.Exists(_dbPath))
         {
-            TbStatus.Text = $"DB가 없습니다: {_dbPath}";
+            TbStatus.Text = "DB 파일이 없습니다. 먼저 스캔을 실행하세요.";
             ApplyFilters();
             return;
         }
@@ -527,7 +572,8 @@ public partial class MainWindow : Window
                    (SELECT min(u.first_seen_at) FROM program_folder_usage u WHERE u.folder_id = f.id) AS first_used_at,
                    (SELECT sum(u.hits) FROM program_folder_usage u WHERE u.folder_id = f.id) AS hits,
                    fl.orphan_tier, fl.reasons_kr,
-                   (SELECT max(u.last_seen_at) FROM program_folder_usage u WHERE u.folder_id = f.id) AS last_detail_at
+                   (SELECT max(u.last_seen_at) FROM program_folder_usage u WHERE u.folder_id = f.id) AS last_detail_at,
+                   f.parent_path
             FROM folders f
             LEFT JOIN folder_flags fl ON fl.folder_id = f.id
             WHERE f.is_present = 1
@@ -555,11 +601,16 @@ public partial class MainWindow : Window
                 Hits = reader.IsDBNull(14) ? null : reader.GetInt64(14),
                 OrphanTier = reader.IsDBNull(15) ? null : reader.GetString(15),
                 OrphanReasons = reader.IsDBNull(16) ? null : reader.GetString(16),
-                HasDetailUsage = reader.IsDBNull(17) ? false : reader.GetString(17).Length > 0,
+                HasDetailUsage = !reader.IsDBNull(17) && reader.GetString(17).Length > 0,
+                ParentPath = reader.IsDBNull(18) ? "" : reader.GetString(18),
             });
         }
-        // 폴더 행에는 부모와 그 안의 하위 폴더가 둘 다 들어 있다 (예: .android 와 .android\avd).
-        // 전체 합계는 최상위(다른 추적 폴더에 포함되지 않는) 행만 더해 중복을 없앤다.
+        reader.Close();
+
+        BuildTree();
+
+        // 폴더 행에는 부모와 그 안의 하위 폴더가 둘 다 들어 있다 (예: .android 와 .android\avd,
+        // 그리고 추적 subtree 의 모든 하위 폴더). 전체 합계는 최상위 행만 더해 중복을 없앤다.
         long dedup = 0;
         var tops = new List<string>();
         foreach (var it in _all.OrderBy(i => i.Path.Length))
@@ -570,8 +621,69 @@ public partial class MainWindow : Window
             dedup += it.SizeBytes;
         }
         _totalDedupBytes = dedup;
-        TbStatus.Text = $"폴더 {_all.Count}개 로드됨";
         ApplyFilters();
+
+        // 필터/트리 상태와 무관하게 전체 로드 결과를 남길 수 있도록 개수는 상태줄에 포함된다
+        if (_all.Count == 0) TbStatus.Text = "표시할 폴더가 없습니다. 먼저 스캔을 실행하세요.";
+    }
+
+    // parent_path 로 폴더 행을 트리로 잇는다 (copilot 과 그 하위 폴더, home 하위 디렉터리 등)
+    private void BuildTree()
+    {
+        var byPath = new Dictionary<string, FolderItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var it in _all)
+        {
+            it.Children.Clear();
+            it.Depth = 0;
+            it.SubtreeRootName = "";
+            it.SubtreeRootPath = "";
+            byPath[it.Path] = it;
+        }
+        foreach (var it in _all)
+        {
+            string parentPath = (it.ParentPath ?? "").TrimEnd('\\');
+            if (parentPath.Length == 0 || !byPath.TryGetValue(parentPath, out var parent) ||
+                ReferenceEquals(parent, it) ||
+                !it.Path.StartsWith(parent.Path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                _roots.Add(it);
+                continue;
+            }
+            parent.Children.Add(it);
+        }
+
+        static int CompareNodes(FolderItem a, FolderItem b)
+        {
+            int c = b.SizeBytes.CompareTo(a.SizeBytes);
+            return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+        }
+        void Finish(FolderItem node, int depth, string subRootName, string subRootPath)
+        {
+            bool isSubtree = node.RootType == "subtree";
+            node.Depth = depth;
+            if (isSubtree && subRootPath.Length == 0)
+            {
+                // 부모 행을 못 찾은 subtree 행은 스스로를 루트로 본다
+                subRootName = node.Name;
+                subRootPath = node.Path;
+            }
+            node.SubtreeRootName = isSubtree ? subRootName : "";
+            node.SubtreeRootPath = isSubtree ? subRootPath : "";
+            node.IsExpanded = _expandState.TryGetValue(node.Path, out bool exp) ? exp : depth == 0;
+            node.Children.Sort(CompareNodes);
+            foreach (var ch in node.Children)
+            {
+                string nextName = subRootName, nextPath = subRootPath;
+                if (!isSubtree && ch.RootType == "subtree")
+                {
+                    nextName = node.Name;
+                    nextPath = node.Path;
+                }
+                Finish(ch, depth + 1, nextName, nextPath);
+            }
+        }
+        _roots.Sort(CompareNodes);
+        foreach (var root in _roots) Finish(root, 0, "", "");
     }
 
     private void ApplyFilters()
@@ -591,15 +703,90 @@ public partial class MainWindow : Window
         if (search.Length > 0)
             q = q.Where(i => i.Path.Contains(search, StringComparison.OrdinalIgnoreCase)
                           || (i.BestProgram ?? "").Contains(search, StringComparison.OrdinalIgnoreCase));
-        var list = q.ToList();
+        var matched = q.ToList();
+        var matchedSet = new HashSet<FolderItem>(matched);
+
+        // 필터에 맞는 항목과 그 조상(문맥)만 트리 순서로 보여준다.
+        // 조상이 접혀 있어도 매칭된 하위 항목이 있으면 그 경로는 자동으로 펼쳐 보여준다.
+        var memo = new Dictionary<FolderItem, bool>();
+        bool HasMatch(FolderItem n)
+        {
+            if (memo.TryGetValue(n, out bool v)) return v;
+            bool hit = matchedSet.Contains(n);
+            if (!hit)
+                foreach (var c in n.Children)
+                    if (HasMatch(c)) { hit = true; break; }
+            memo[n] = hit;
+            return hit;
+        }
+        var rows = new List<FolderItem>(matched.Count + 16);
+        void Visit(FolderItem n)
+        {
+            if (!HasMatch(n)) return;
+            rows.Add(n);
+            if (n.Children.Count == 0) return;
+            bool childMatched = false;
+            foreach (var c in n.Children)
+                if (HasMatch(c)) { childMatched = true; break; }
+            if (n.IsExpanded || (childMatched && !matchedSet.Contains(n)))
+                foreach (var c in n.Children) Visit(c);
+        }
+        foreach (var root in _roots) Visit(root);
+
         _view.Clear();
-        foreach (var item in list) _view.Add(item);
+        foreach (var item in rows) _view.Add(item);
         int observed = _all.Count(i => i.LastUsedAt is not null);
-        long shownBytes = list.Sum(i => i.SizeBytes);
-        TbStatus.Text = $"{list.Count}개 표시 / 전체 {_all.Count}개 · 표시 합계 {FolderItem.Human(shownBytes)} · 전체 합계 {FolderItem.Human(_totalDedupBytes)} (하위 폴더 중복 제외) · 관찰된 폴더 {observed}개";
+        long shownBytes = matched.Sum(i => i.SizeBytes);
+        string shownNote = rows.Count != matched.Count
+            ? $"필터 일치 {matched.Count}개 (트리 {rows.Count}행 표시)"
+            : $"{matched.Count}개 표시";
+        TbStatus.Text = $"{shownNote} / 전체 {_all.Count}개 · 표시 합계 {FolderItem.Human(shownBytes)} · 전체 합계 {FolderItem.Human(_totalDedupBytes)} (하위 폴더 중복 제외) · 관찰된 폴더 {observed}개";
     }
 
     private void Filter_Changed(object sender, RoutedEventArgs e) => ApplyFilters();
+
+    private void SetExpanded(FolderItem it, bool expanded)
+    {
+        _expandState[it.Path] = expanded;
+        it.IsExpanded = expanded;
+    }
+
+    private void ToggleExpand_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.DataContext is FolderItem it && it.HasChildren)
+        {
+            SetExpanded(it, !it.IsExpanded);
+            ApplyFilters();
+            e.Handled = true;
+        }
+    }
+
+    private void ToggleExpandSelected_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var it in Grid.SelectedItems.OfType<FolderItem>().Where(i => i.HasChildren).ToList())
+            SetExpanded(it, !it.IsExpanded);
+        ApplyFilters();
+    }
+
+    private void ExpandAll_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var it in _all)
+        {
+            _expandState[it.Path] = true;
+            it.IsExpanded = true;
+        }
+        ApplyFilters();
+    }
+
+    private void CollapseAll_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var it in _all)
+        {
+            _expandState[it.Path] = false;
+            it.IsExpanded = false;
+        }
+        ApplyFilters();
+    }
 
     private void Refresh_Click(object sender, RoutedEventArgs e)
     {
@@ -617,12 +804,67 @@ public partial class MainWindow : Window
             TbDetails.Text = "행을 선택하면 프로그램·근거·사용 기록이 여기에 표시됩니다.";
             return;
         }
+        string treeInfo = it.HasChildren
+            ? (it.RootType == "subtree"
+                ? $"\n트리: [{it.SubtreeRootName} 하위] {it.Depth}단계 · 직접 하위 폴더 {it.Children.Count}개 (▸/▾ 로 펼침)"
+                : $"\n트리: 직접 하위 폴더 {it.Children.Count}개 (▸/▾ 로 펼침)")
+            : "";
         TbDetails.Text =
             $"경로: {it.Path}\n" +
             $"프로그램: {it.BestProgram ?? "(미연결)"} (신뢰도 {it.BestConfidence?.ToString() ?? "-"})\n" +
             $"최초 사용: {it.FirstUsedAt ?? "-"} / 마지막 사용: {it.LastUsedAt ?? "-"} / HIT {it.Hits?.ToString() ?? "-"}\n" +
             $"사용중: {(it.InUseNow ? it.InUseBy : "아니오")}\n" +
-            $"판정: {it.OrphanTier ?? "-"} {(it.OrphanReasons is null ? "" : "— " + it.OrphanReasons)}";
+            $"판정: {it.OrphanTier ?? "-"} {(it.OrphanReasons is null ? "" : "— " + it.OrphanReasons)}" +
+            treeInfo +
+            FileTrackingSummary(it);
+    }
+
+    // 개별 파일 추적(opt-in) 결과: 선택 폴더(하위 포함)의 파일 수·사용 기록 요약
+    private string FileTrackingSummary(FolderItem it)
+    {
+        try
+        {
+            using var conn = OpenDb();
+            conn.Open();
+            string prefix = it.Path.TrimEnd('\\') + "\\%";
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT count(*), COALESCE(sum(size_bytes),0) FROM files" +
+                                  " WHERE is_present=1 AND (folder_id=$id OR path LIKE $prefix)";
+                cmd.Parameters.AddWithValue("$id", it.Id);
+                cmd.Parameters.AddWithValue("$prefix", prefix);
+                using var r = cmd.ExecuteReader();
+                if (!r.Read()) return "";
+                long count = r.GetInt64(0);
+                long bytes = r.GetInt64(1);
+                if (count == 0) return "\n개별 파일: 기록 없음 (파일 추적 OFF 이거나 아직 스캔 전)";
+                string used = "";
+                using (var cmd2 = conn.CreateCommand())
+                {
+                    cmd2.CommandText = """
+                        SELECT p.name, fi.name, u.hits, COALESCE(u.last_seen_at, u.first_seen_at)
+                        FROM program_file_usage u
+                        JOIN files fi ON fi.id = u.file_id
+                        JOIN programs p ON p.id = u.program_id
+                        WHERE fi.is_present = 1 AND (fi.folder_id = $id OR fi.path LIKE $prefix)
+                        ORDER BY COALESCE(u.last_seen_at, u.first_seen_at) DESC, u.hits DESC
+                        LIMIT 3
+                        """;
+                    cmd2.Parameters.AddWithValue("$id", it.Id);
+                    cmd2.Parameters.AddWithValue("$prefix", prefix);
+                    using var r2 = cmd2.ExecuteReader();
+                    var parts = new List<string>();
+                    while (r2.Read())
+                        parts.Add($"{r2.GetString(0)}→{r2.GetString(1)} ({r2.GetInt64(2)}회, {r2.GetString(3)})");
+                    if (parts.Count > 0) used = " · 사용: " + string.Join("; ", parts);
+                }
+                return $"\n개별 파일: {count}개 ({FolderItem.Human(bytes)}){used}";
+            }
+        }
+        catch
+        {
+            return ""; // files 테이블이 아직 없는 DB (track_files 스캔 전)
+        }
     }
 
     private void Grid_MouseDoubleClick(object sender, System.Windows.Input.MouseButtonEventArgs e) => OpenFolder_Click(sender, e);
@@ -633,19 +875,42 @@ public partial class MainWindow : Window
             Process.Start(new ProcessStartInfo("explorer.exe", $"\"{it.Path}\"") { UseShellExecute = true });
     }
 
+    private static string DirPrefix(string path) => path.TrimEnd('\\') + "\\";
+
     private void DeleteSelected_Click(object sender, RoutedEventArgs e)
     {
         var items = Grid.SelectedItems.Cast<FolderItem>().ToList();
-        var blocked = items.Where(i => i.InUseNow).ToList();
-        var targets = items.Where(i => !i.InUseNow).ToList();
+        if (items.Count == 0)
+        {
+            TbStatus.Text = "선택된 항목이 없습니다";
+            return;
+        }
+        // 부모와 자식을 함께 선택한 경우 자식은 부모 삭제에 포함되므로 부모만 처리한다
+        var selectedOrdered = items.OrderBy(i => i.Path.Length).ToList();
+        var top = new List<FolderItem>();
+        foreach (var it in selectedOrdered)
+        {
+            if (top.Any(t => it.Path.StartsWith(DirPrefix(t.Path), StringComparison.OrdinalIgnoreCase))) continue;
+            top.Add(it);
+        }
+        // 자신 또는 추적 중인 하위 폴더가 사용 중이면 삭제하지 않는다
+        bool IsBusy(FolderItem it)
+        {
+            if (it.InUseNow) return true;
+            string prefix = DirPrefix(it.Path);
+            return _all.Any(d => d.InUseNow && d.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        }
+        var blocked = top.Where(IsBusy).ToList();
+        var targets = top.Where(i => !IsBusy(i)).ToList();
         if (targets.Count == 0)
         {
-            TbStatus.Text = blocked.Count > 0 ? "선택 항목이 모두 사용 중이라 보낼 수 없습니다" : "선택된 항목이 없습니다";
+            TbStatus.Text = blocked.Count > 0 ? "선택 항목이 모두 사용 중(하위 폴더 포함)이라 보낼 수 없습니다" : "선택된 항목이 없습니다";
             return;
         }
         var ok = System.Windows.MessageBox.Show(
             $"{targets.Count}개 항목 ({FolderItem.Human(targets.Sum(i => i.SizeBytes))})을 휴지통으로 보낼까요?\n" +
-            "휴지통에서 복원할 수 있습니다.",
+            "휴지통에서 복원할 수 있습니다." +
+            (blocked.Count > 0 ? $"\n사용 중인 항목 {blocked.Count}개(하위 폴더 포함)는 제외됩니다." : ""),
             "확인", MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (ok != MessageBoxResult.Yes) return;
 
@@ -665,15 +930,19 @@ public partial class MainWindow : Window
                 if (Directory.Exists(it.Path)) Recycle(it.Path, isDir: true);
                 else if (File.Exists(it.Path)) Recycle(it.Path, isDir: false);
                 using var cmd = conn.CreateCommand();
+                // 부모를 보내면 DB 에 남은 하위 폴더 행도 함께 사라진 것으로 표시한다
                 cmd.CommandText = """
-                    UPDATE folders SET is_present = 0 WHERE id = $id;
+                    UPDATE folders SET is_present = 0
+                     WHERE id = $id
+                        OR (length(path) > length($path)
+                            AND lower(substr(path, 1, length($path) + 1)) = lower($path) || '\');
                     INSERT INTO folder_notes(folder_id, note, source, created_at)
                     VALUES($id, 'UI에서 휴지통으로 보냄', 'ai', datetime('now','localtime'));
                     INSERT INTO recycled_items(path, size_bytes, recycled_at, folder_id)
                     VALUES($path, $size, datetime('now','localtime'), $id);
                     """;
                 cmd.Parameters.AddWithValue("$id", it.Id);
-                cmd.Parameters.AddWithValue("$path", it.Path);
+                cmd.Parameters.AddWithValue("$path", it.Path.TrimEnd('\\'));
                 cmd.Parameters.AddWithValue("$size", it.SizeBytes);
                 cmd.ExecuteNonQuery();
                 done++;
@@ -683,9 +952,10 @@ public partial class MainWindow : Window
                 errors.Add($"{it.Path}: {ex.Message}");
             }
         }
-        TbStatus.Text = $"휴지통으로 보냄 {done}개" +
-                        (errors.Count > 0 ? $" · 실패 {errors.Count}개 ({errors[0]})" : "");
         LoadData();
+        TbStatus.Text = $"휴지통으로 보냄 {done}개" +
+                        (blocked.Count > 0 ? $" · 사용 중 제외 {blocked.Count}개" : "") +
+                        (errors.Count > 0 ? $" · 실패 {errors.Count}개 ({errors[0]})" : "");
     }
 
     // ------------------------------------------------------------------ 휴지통 (SHFileOperation)

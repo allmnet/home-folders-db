@@ -227,6 +227,20 @@ static std::string now_iso() {
     return buf;
 }
 
+static std::string filetime_to_iso(const FILETIME &ft) {
+    FILETIME local{};
+    SYSTEMTIME st{};
+    if (!FileTimeToLocalFileTime(&ft, &local) || !FileTimeToSystemTime(&local, &st)) return {};
+    TIME_ZONE_INFORMATION tzi{};
+    DWORD r = GetTimeZoneInformation(&tzi);
+    int bias = tzi.Bias + (r == TIME_ZONE_ID_DAYLIGHT ? tzi.DaylightBias : tzi.StandardBias);
+    int off = -bias;
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d%+03d:%02d",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, off / 60, std::abs(off % 60));
+    return buf;
+}
+
 static std::wstring lower_w(std::wstring s) {
     if (!s.empty()) CharLowerBuffW(s.data(), (DWORD)s.size());
     return s;
@@ -298,6 +312,10 @@ struct Options {
     bool usage_detail = false;
     bool hide_console = false;
     bool use_etw = true;          // Kernel-File ETW 읽기 이벤트 (관리자/서비스에서만 동작)
+    // subtree(기본 %LOCALAPPDATA%\copilot) 아래 폴더 트리 추적 + opt-in 파일별 추적
+    bool subtree_enabled = true;
+    bool track_files = false;
+    std::vector<std::wstring> subtrees; // 정규화(소문자) 경로
     std::wstring log_path;
     int runtime_sec = 0;          // 0 = 계속 실행
     int interval_sec = 10;       // 배치 주기
@@ -330,6 +348,9 @@ static std::wstring normalize_path_key(const std::wstring &p) {
 struct IniConfig {
     std::wstring db, root, log;
     int usage_detail = -1; // -1 = 미지정
+    int subtree_enabled = -1;
+    int track_files = -1;
+    std::vector<std::wstring> subtrees;
     std::vector<std::wstring> excludes;
 };
 
@@ -357,6 +378,9 @@ static IniConfig load_ini(const std::wstring &path) {
         else if (key == L"root") cfg.root = expand_env(val);
         else if (key == L"log") cfg.log = expand_env(val);
         else if (key == L"usage_detail") cfg.usage_detail = (val == L"1" || lower_w(val) == L"true") ? 1 : 0;
+        else if (key == L"subtree_enabled") cfg.subtree_enabled = (val == L"1" || lower_w(val) == L"true") ? 1 : 0;
+        else if (key == L"track_files") cfg.track_files = (val == L"1" || lower_w(val) == L"true") ? 1 : 0;
+        else if (key == L"subtree") cfg.subtrees.push_back(normalize_path_key(val));
         else if (key == L"exclude") cfg.excludes.push_back(normalize_path_key(val));
     }
     return cfg;
@@ -379,8 +403,20 @@ public:
                 " first_seen_at TEXT NOT NULL, last_seen_at TEXT, hits INTEGER NOT NULL DEFAULT 0,"
                 " PRIMARY KEY (program_id, folder_id));")
             || !db_.run("CREATE TABLE IF NOT EXISTS scan_requests ("
-                        " id INTEGER PRIMARY KEY, kind TEXT NOT NULL, requested_at TEXT NOT NULL, note TEXT);"))
+                        " id INTEGER PRIMARY KEY, kind TEXT NOT NULL, requested_at TEXT NOT NULL, note TEXT);")
+            || !db_.run(
+                "CREATE TABLE IF NOT EXISTS files ("
+                " id INTEGER PRIMARY KEY, folder_id INTEGER NOT NULL, path TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+                " name TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, mtime TEXT,"
+                " is_present INTEGER NOT NULL DEFAULT 1, first_seen_at TEXT NOT NULL,"
+                " last_seen_at TEXT NOT NULL, scan_run_id INTEGER);"
+                " CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id, is_present);"
+                " CREATE TABLE IF NOT EXISTS program_file_usage ("
+                " program_id INTEGER NOT NULL, file_id INTEGER NOT NULL, first_seen_at TEXT NOT NULL,"
+                " last_seen_at TEXT, hits INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (program_id, file_id));"))
             return false;
+        file_tracking_ = opt_.track_files && opt_.subtree_enabled && !opt_.subtrees.empty();
+        subtree_roots_low_ = opt_.subtrees;
         reload_folders();
         return true;
     }
@@ -431,6 +467,17 @@ public:
 
     bool is_excluded_path(const std::wstring &low) const { return is_excluded(low); }
 
+    bool in_tracked_subtree(const std::wstring &low) const {
+        if (!file_tracking_) return false;
+        for (auto &root : subtree_roots_low_) {
+            if (root.empty() || low.size() < root.size()) continue;
+            if (low.compare(0, root.size(), root) == 0 &&
+                (low.size() == root.size() || low[root.size()] == L'\\' || low[root.size()] == L'/'))
+                return true;
+        }
+        return false;
+    }
+
     // ETW 스레드에서 호출: (exe 이름, 파일 경로) 1건을 보류 큐에 넣는다 (폰더 매칭은 flush 시)
     void add_read(const std::wstring &exe, const std::wstring &file) {
         std::lock_guard<std::mutex> lk(reads_mutex_);
@@ -446,14 +493,19 @@ public:
         }
         if (batch.empty()) return;
         std::string ts = now_iso();
-        size_t recorded = 0;
+        size_t recorded = 0, files_recorded = 0;
         for (auto &[exe, file] : batch) {
-            const FolderRow *f = match_folder(lower_w(file));
+            std::wstring low = lower_w(file);
+            const FolderRow *f = match_folder(low);
             if (!f) continue;
             long long pid = ensure_program(exe, ts);
             if (pid > 0 && record_usage(pid, f->id, ts)) ++recorded;
+            if (pid > 0 && in_tracked_subtree(low)) {
+                long long file_id = ensure_file(file, f->id, ts);
+                if (file_id > 0 && record_file_usage(pid, file_id, ts)) ++files_recorded;
+            }
         }
-        if (g_verbose) logf("[read] %zu observed, %zu recorded", batch.size(), recorded);
+        if (g_verbose) logf("[read] %zu observed, %zu folder(s), %zu file(s) recorded", batch.size(), recorded, files_recorded);
     }
 
     void request_scan(const std::string &kind, const std::string &note) {
@@ -529,13 +581,26 @@ public:
         }
         if (folder_programs.empty()) return;
         std::string ts = now_iso();
-        size_t recorded = 0;
-        for (auto &[folder_id, programs] : folder_programs)
+        size_t recorded = 0, files_recorded = 0;
+        for (auto &[folder_id, programs] : folder_programs) {
+            std::vector<long long> file_ids;
+            if (file_tracking_) {
+                for (auto &path : folder_files[folder_id]) {
+                    if (!in_tracked_subtree(lower_w(path))) continue;
+                    long long file_id = ensure_file(path, folder_id, ts);
+                    if (file_id > 0) file_ids.push_back(file_id);
+                }
+            }
             for (auto &prog : programs) {
                 long long pid = ensure_program(prog, ts);
                 if (pid > 0 && record_usage(pid, folder_id, ts)) ++recorded;
+                if (pid > 0)
+                    for (long long file_id : file_ids)
+                        if (record_file_usage(pid, file_id, ts)) ++files_recorded;
             }
-        if (g_verbose) logf("[use] %zu folder(s), %zu record(s)", folder_programs.size(), recorded);
+        }
+        if (g_verbose) logf("[use] %zu folder(s), %zu folder record(s), %zu file record(s)", folder_programs.size(),
+                            recorded, files_recorded);
     }
 
 private:
@@ -561,6 +626,83 @@ private:
         }
         if (id > 0) program_ids_[name] = id;
         return id;
+    }
+
+    // 파일 추적(opt-in): subtree 아래 실제 존재하는 파일만 files 행을 보장하고 id를 돌려준다.
+    long long ensure_file(const std::wstring &file, long long folder_id, const std::string &ts) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fad)) return -1;
+        if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return -1;
+        long long size = ((long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        std::string mtime = filetime_to_iso(fad.ftLastWriteTime);
+        std::string path_u8 = Sqlite::to_utf8(file);
+        std::string name_u8 = Sqlite::to_utf8(basename_of(file));
+        std::wstring key = lower_w(file);
+        auto it = file_ids_.find(key);
+        long long id = it != file_ids_.end() ? it->second : -1;
+        if (id < 0) {
+            sqlite3_stmt *st = nullptr;
+            if (db_.prepare_v2(db_.db, "SELECT id FROM files WHERE path=? COLLATE NOCASE", -1, &st, nullptr) == SQLITE_OK_) {
+                db_.bind_text(st, 1, path_u8.c_str(), (int)path_u8.size(), SQLITE_TRANSIENT_);
+                if (db_.step(st) == SQLITE_ROW_) id = db_.column_int64(st, 0);
+                db_.finalize(st);
+            }
+        }
+        if (id > 0) {
+            sqlite3_stmt *st = nullptr;
+            if (db_.prepare_v2(db_.db,
+                               "UPDATE files SET folder_id=?, name=?, size_bytes=?, mtime=?, is_present=1, last_seen_at=?"
+                               " WHERE id=?",
+                               -1, &st, nullptr) == SQLITE_OK_) {
+                db_.bind_int64(st, 1, folder_id);
+                db_.bind_text(st, 2, name_u8.c_str(), (int)name_u8.size(), SQLITE_TRANSIENT_);
+                db_.bind_int64(st, 3, size);
+                db_.bind_text(st, 4, mtime.c_str(), (int)mtime.size(), SQLITE_TRANSIENT_);
+                db_.bind_text(st, 5, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+                db_.bind_int64(st, 6, id);
+                db_.step(st);
+                db_.finalize(st);
+            }
+        } else {
+            sqlite3_stmt *st = nullptr;
+            if (db_.prepare_v2(db_.db,
+                               "INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at)"
+                               " VALUES(?,?,?,?,?,1,?,?)",
+                               -1, &st, nullptr) == SQLITE_OK_) {
+                db_.bind_int64(st, 1, folder_id);
+                db_.bind_text(st, 2, path_u8.c_str(), (int)path_u8.size(), SQLITE_TRANSIENT_);
+                db_.bind_text(st, 3, name_u8.c_str(), (int)name_u8.size(), SQLITE_TRANSIENT_);
+                db_.bind_int64(st, 4, size);
+                db_.bind_text(st, 5, mtime.c_str(), (int)mtime.size(), SQLITE_TRANSIENT_);
+                db_.bind_text(st, 6, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+                db_.bind_text(st, 7, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+                if (db_.step(st) == SQLITE_DONE_) id = db_.last_insert_rowid(db_.db);
+                db_.finalize(st);
+            }
+        }
+        if (id > 0) {
+            if (file_ids_.size() > 8192) file_ids_.clear();
+            file_ids_[key] = id;
+        }
+        return id;
+    }
+
+    bool record_file_usage(long long program_id, long long file_id, const std::string &ts) {
+        sqlite3_stmt *st = nullptr;
+        const char *sql = opt_.usage_detail
+            ? "INSERT INTO program_file_usage(program_id,file_id,first_seen_at,last_seen_at,hits)"
+              " VALUES(?,?,?,?,1) ON CONFLICT(program_id,file_id)"
+              " DO UPDATE SET last_seen_at=excluded.last_seen_at, hits=hits+1"
+            : "INSERT INTO program_file_usage(program_id,file_id,first_seen_at) VALUES(?,?,?)"
+              " ON CONFLICT(program_id,file_id) DO NOTHING";
+        if (db_.prepare_v2(db_.db, sql, -1, &st, nullptr) != SQLITE_OK_) return false;
+        db_.bind_int64(st, 1, program_id);
+        db_.bind_int64(st, 2, file_id);
+        db_.bind_text(st, 3, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+        if (opt_.usage_detail) db_.bind_text(st, 4, ts.c_str(), (int)ts.size(), SQLITE_TRANSIENT_);
+        int src = db_.step(st);
+        db_.finalize(st);
+        return src == SQLITE_DONE_;
     }
 
     bool record_usage(long long program_id, long long folder_id, const std::string &ts) {
@@ -601,6 +743,9 @@ private:
     std::set<std::pair<std::wstring, std::wstring>> pending_reads_;
     std::chrono::steady_clock::time_point last_folder_reload_{};
     std::unordered_map<std::string, long long> program_ids_;
+    bool file_tracking_ = false;
+    std::vector<std::wstring> subtree_roots_low_;
+    std::unordered_map<std::wstring, long long> file_ids_;
     std::unordered_map<long long, CacheEntry> attrib_cache_;
     std::unordered_map<long long, std::chrono::steady_clock::time_point> attrib_fail_;
 };
@@ -1246,6 +1391,9 @@ static int collector_main(int argc, wchar_t **argv) {
     if (!cfg.root.empty()) opt.root = cfg.root;
     if (!cfg.log.empty()) opt.log_path = cfg.log;
     if (cfg.usage_detail == 1) opt.usage_detail = true;
+    if (cfg.subtree_enabled >= 0) opt.subtree_enabled = cfg.subtree_enabled == 1;
+    if (cfg.track_files >= 0) opt.track_files = cfg.track_files == 1;
+    opt.subtrees = cfg.subtrees;
     std::vector<std::wstring> excludes = cfg.excludes;
 
     for (int i = 1; i < argc; ++i) {
@@ -1256,6 +1404,10 @@ static int collector_main(int argc, wchar_t **argv) {
         else if (a == L"--config") { ++i; }
         else if (a == L"--usage-detail") opt.usage_detail = true;
         else if (a == L"--no-etw") opt.use_etw = false;
+        else if (a == L"--no-subtree") opt.subtree_enabled = false;
+        else if (a == L"--track-files") opt.track_files = true;
+        else if (a == L"--no-track-files") opt.track_files = false;
+        else if (a == L"--subtree") opt.subtrees.push_back(normalize_path_key(next()));
         else if (a == L"--exclude") excludes.push_back(normalize_path_key(next()));
         else if (a == L"--hide") opt.hide_console = true;
         else if (a == L"--log") opt.log_path = expand_env(next());
@@ -1265,11 +1417,16 @@ static int collector_main(int argc, wchar_t **argv) {
         else if (a == L"--help" || a == L"-h") {
             std::fwprintf(stdout,
                           L"home-usage [--config ini] [--db db] [--root dir] [--exclude path]... "
-                          L"[--usage-detail] [--hide] [--log file] [--runtime sec] [--interval sec] [--verbose]\n");
+                          L"[--usage-detail] [--no-subtree] [--subtree dir]... [--track-files|--no-track-files] "
+                          L"[--hide] [--log file] [--runtime sec] [--interval sec] [--verbose]\n");
             return 0;
         }
     }
     if (opt.roots.empty() && !opt.root.empty()) opt.roots.push_back(opt.root);
+    // 기본 추적 subtree: <root>\AppData\Local\copilot.
+    // 서비스(LocalSystem)는 LOCALAPPDATA 가 시스템 프로필이라 --root 기준으로 계산해야 한다.
+    if (opt.subtree_enabled && opt.subtrees.empty() && !opt.root.empty())
+        opt.subtrees.push_back(normalize_path_key(opt.root + L"\\AppData\\Local\\copilot"));
     // 예외 경로가 하나도 없으면 Windows 기본 임시 디렉토리와 자격증명 폴더를 제외한다
     if (excludes.empty()) {
         for (const wchar_t *def : {L"%TEMP%", L"%TMP%", L"C:\\Windows\\Temp"})
@@ -1315,7 +1472,9 @@ static int collector_main(int argc, wchar_t **argv) {
             if (pos != std::wstring::npos) opt.db_path = dir.substr(0, pos + 1) + opt.db_path;
         }
     }
-    logf("collector_main: opening db %ls", opt.db_path.c_str());
+    logf("collector_main: opening db %ls (usage_detail=%d subtree_enabled=%d subtrees=%zu track_files=%d)",
+         opt.db_path.c_str(), opt.usage_detail ? 1 : 0, opt.subtree_enabled ? 1 : 0, opt.subtrees.size(),
+         opt.track_files ? 1 : 0);
     Sqlite db;
     if (!db.open(opt.db_path)) {
         logf("cannot open database");

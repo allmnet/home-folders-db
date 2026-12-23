@@ -264,9 +264,11 @@ inline void rebuild_fts(Sqlite &db) {
         Stmt st(db, "SELECT f.id, f.name, f.path, f.root_type,"
                     " (SELECT group_concat(p.name,' ') FROM folder_programs fp JOIN programs p ON p.id=fp.program_id WHERE fp.folder_id=f.id),"
                     " (SELECT group_concat(p.publisher,' ') FROM folder_programs fp JOIN programs p ON p.id=fp.program_id WHERE fp.folder_id=f.id)"
-                    " FROM folders f WHERE f.is_present=1");
+                    // subtree 하위 폴더는 FTS 검색 노이즈가 크고 행 수가 많아 제외한다 (folders 테이블에는 그대로 있음)
+                    " FROM folders f WHERE f.is_present=1 AND f.root_type NOT IN ('subtree','subtree_root')");
         while (st.step()) rows.push_back({st.col_i64(0), st.col_text(1), st.col_text(2), st.col_text(3), st.col_text(4), st.col_text(5)});
     }
+    Stmt ins(db, "INSERT INTO folder_search(rowid,folder_name,path,program_name,publisher,note_kr) VALUES(?,?,?,?,?,?)");
     for (auto &r : rows) {
         std::string note;
         std::wstring path_low = lower_w(w_from_utf8(r.path));
@@ -284,7 +286,7 @@ inline void rebuild_fts(Sqlite &db) {
             }
             if (!pat.empty() && path_low.find(pat) != std::wstring::npos) { note = m.note; break; }
         }
-        Stmt ins(db, "INSERT INTO folder_search(rowid,folder_name,path,program_name,publisher,note_kr) VALUES(?,?,?,?,?,?)");
+        ins.reset();
         ins.i64(1, r.id).text(2, r.name).text(3, r.path).text(4, r.progs).text(5, r.pubs).text(6, note);
         ins.done();
     }

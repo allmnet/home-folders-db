@@ -25,6 +25,8 @@ public class AppConfig
     // Home 프로젝트 하위 재생성 디렉터리 / dot 폴더 하위 디렉터리 행 최소 크기(MB). 0 = 크기 무관 전부 추적
     public long SubdirMinMb { get; set; } = 10;
     public long DotSubdirMinMb { get; set; } = 1;
+    // 수집기 재스캔 요청(scan_requests)이 있으면 UI가 자동으로 스캔하는지
+    public bool AutoScanOnRequest { get; set; }
     public List<string> Subtrees { get; } = new();
 
     // UI 필터 상태 (창을 닫아도 유지)
@@ -64,6 +66,7 @@ public class AppConfig
                 case "track_files": cfg.TrackFiles = val is "1" or "true" or "True"; break;
                 case "subdir_min_mb": if (long.TryParse(val, out long smin)) cfg.SubdirMinMb = Math.Max(0, smin); break;
                 case "dot_subdir_min_mb": if (long.TryParse(val, out long dmin)) cfg.DotSubdirMinMb = Math.Max(0, dmin); break;
+                case "auto_scan_on_request": cfg.AutoScanOnRequest = val is "1" or "true" or "True"; break;
                 case "subtree": cfg.Subtrees.Add(Environment.ExpandEnvironmentVariables(val)); break;
                 case "exclude": cfg.Excludes.Add(Environment.ExpandEnvironmentVariables(val)); break;
                 case "filter_days": cfg.FilterDays = int.TryParse(val, out var fd) ? fd : cfg.FilterDays; break;
@@ -89,6 +92,7 @@ public class AppConfig
         lines.Add($"track_files={(TrackFiles ? 1 : 0)}");
         lines.Add($"subdir_min_mb={SubdirMinMb}");
         lines.Add($"dot_subdir_min_mb={DotSubdirMinMb}");
+        lines.Add($"auto_scan_on_request={(AutoScanOnRequest ? 1 : 0)}");
         foreach (var s in Subtrees.Distinct(StringComparer.OrdinalIgnoreCase))
             lines.Add($"subtree={s}");
         foreach (var e in Excludes.Distinct(StringComparer.OrdinalIgnoreCase))
@@ -163,7 +167,7 @@ public static class Cli
         if (args.Length == 0) return false;
         string cmd = args[0].ToLowerInvariant();
         if (cmd is not ("--print-config" or "--set-ui-autostart" or "--set-service" or "--add-exclude" or "--remove-exclude"
-                       or "--set-usage-detail" or "--set-track-files" or "--set-subtree" or "--set-db" or "--mcp" or "--service-status"))
+                       or "--set-usage-detail" or "--set-track-files" or "--set-auto-scan" or "--set-subtree" or "--set-db" or "--mcp" or "--service-status"))
             return false;
         if (!AttachConsole(unchecked((uint)-1))) AllocConsole();
         for (int i = 0; i + 1 < args.Length; i++)
@@ -179,6 +183,7 @@ public static class Cli
                 Console.WriteLine($"track_files={(cfg.TrackFiles ? 1 : 0)}");
                 Console.WriteLine($"subdir_min_mb={cfg.SubdirMinMb}");
                 Console.WriteLine($"dot_subdir_min_mb={cfg.DotSubdirMinMb}");
+                Console.WriteLine($"auto_scan_on_request={(cfg.AutoScanOnRequest ? 1 : 0)}");
                 foreach (var s in cfg.Subtrees) Console.WriteLine($"subtree={s}");
                 foreach (var e in cfg.Excludes) Console.WriteLine($"exclude={e}");
                 Console.WriteLine($"ui_autostart={AppConfig.GetUiAutostartCommand() ?? "(off)"}");
@@ -234,6 +239,11 @@ public static class Cli
                 cfg.TrackFiles = args[1] is "1" or "on" or "true";
                 cfg.Save();
                 Console.WriteLine($"track_files={(cfg.TrackFiles ? 1 : 0)}");
+                break;
+            case "--set-auto-scan":
+                cfg.AutoScanOnRequest = args[1] is "1" or "on" or "true";
+                cfg.Save();
+                Console.WriteLine($"auto_scan_on_request={(cfg.AutoScanOnRequest ? 1 : 0)}");
                 break;
             case "--set-subtree":
                 cfg.SubtreeEnabled = args[1] is "1" or "on" or "true";

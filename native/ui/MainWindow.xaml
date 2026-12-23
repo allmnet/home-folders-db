@@ -83,6 +83,9 @@
                     <CheckBox x:Name="CbTrackFiles" Content="개별 파일 추적 (opt-in) — subtree 아래 파일별 행·사용 기록 저장 (DB 크기 증가)" VerticalAlignment="Center"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <CheckBox x:Name="CbAutoScan" Content="수집기 재스캔 요청(scan_requests)이 있으면 자동 스캔" VerticalAlignment="Center"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <CheckBox x:Name="CbService" Content="서비스로 실행 (부팅 시 자동 시작, 관리자 승인 필요) — 수집기 실행 방식은 이것 하나로 통일" VerticalAlignment="Center"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">

@@ -1480,6 +1480,21 @@ int cmd_scan(int argc, wchar_t **argv) {
         db.run("DELETE FROM program_folder_usage WHERE program_id IN (SELECT id FROM programs WHERE"
                " lower(name) IN (" + noise + ") OR name LIKE 'pid-%')");
     }
+    // 여유 페이지가 전체의 1/3을 넘으면 VACUUM (보존 정책 삭제 후 비대해진 파일 회수)
+    {
+        long long free_pages = 0, total_pages = 0;
+        {
+            Stmt st(db, "PRAGMA freelist_count");
+            if (st.step()) free_pages = st.col_i64(0);
+            Stmt st2(db, "PRAGMA page_count");
+            if (st2.step()) total_pages = st2.col_i64(0);
+        }
+        if (total_pages > 0 && free_pages > total_pages / 3) {
+            logf("[vacuum] freelist=%lld/%lld - VACUUM", free_pages, total_pages);
+            db.run("PRAGMA wal_checkpoint(TRUNCATE);");
+            if (db.run("VACUUM;")) logf("[vacuum] done");
+        }
+    }
     logf("[done] folders=%lld linked=%lld unknown=%lld", fcount, linked, fcount - linked);
     run_guard.finished = true;
     return 0;

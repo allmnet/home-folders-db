@@ -164,6 +164,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _searchDebounce = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly DispatcherTimer _scanRequestTimer = new() { Interval = TimeSpan.FromMinutes(1) };
     private bool _scanning;
+    private bool _autoScanOnRequest;
     private long _totalDedupBytes; // 전체 합계(부모 안에 포함된 자식 폴더 크기는 제외)
     private string _dbPath = "";
     private bool _ready; // XAML 초기화 중 이벤트가 먼저 오는 것을 막는다
@@ -187,7 +188,8 @@ public partial class MainWindow : Window
         CbExcludeInUse.IsChecked = cfg.FilterExcludeInUse;
         TbSearch.Text = cfg.FilterSearch;
         _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); ApplyFilters(); };
-        _scanRequestTimer.Tick += (_, _) => UpdateScanRequestBadge();
+        _autoScanOnRequest = cfg.AutoScanOnRequest;
+        _scanRequestTimer.Tick += ScanRequestTimer_Tick;
         _scanRequestTimer.Start();
         Grid.ItemsSource = _view;
         _ready = true;
@@ -195,6 +197,14 @@ public partial class MainWindow : Window
         UpdateScanRequestBadge();
         InitTray();
         EnsureCollectorRunning();
+        // 자동 스캔이 켜져 있고 대기 요청이 있으면 시작 직후 바로 처리한다
+        if (_autoScanOnRequest && UpdateScanRequestBadge() > 0) _ = RunScanAsync();
+    }
+
+    private async void ScanRequestTimer_Tick(object? sender, EventArgs e)
+    {
+        long pending = UpdateScanRequestBadge();
+        if (pending > 0 && _autoScanOnRequest && !_scanning) await RunScanAsync();
     }
 
     // UI가 시작되면 수집기를 자동으로 시작한다.
@@ -443,6 +453,7 @@ public partial class MainWindow : Window
         CbUsageDetail.IsChecked = cfg.UsageDetail;
         CbSubtree.IsChecked = cfg.SubtreeEnabled;
         CbTrackFiles.IsChecked = cfg.TrackFiles;
+        CbAutoScan.IsChecked = cfg.AutoScanOnRequest;
         CbService.IsChecked = _svcInitial = ServiceControl.Exists();
         CbTrayAutostart.IsChecked = AppConfig.IsUiAutostartEnabled;
         RefreshServiceUi();
@@ -483,6 +494,8 @@ public partial class MainWindow : Window
             cfg.UsageDetail = CbUsageDetail.IsChecked == true;
             cfg.SubtreeEnabled = CbSubtree.IsChecked == true;
             cfg.TrackFiles = CbTrackFiles.IsChecked == true;
+            cfg.AutoScanOnRequest = CbAutoScan.IsChecked == true;
+            _autoScanOnRequest = cfg.AutoScanOnRequest;
             cfg.Excludes.Clear();
             foreach (var item in LbExcludes.Items) cfg.Excludes.Add(item?.ToString() ?? "");
             cfg.Save();
@@ -820,10 +833,10 @@ public partial class MainWindow : Window
     private void OpenStaleFiles_Click(object sender, RoutedEventArgs e) =>
         new StaleFilesWindow(_dbPath) { Owner = this }.Show();
 
-    // 수집기가 남긴 재스캔 요청(scan_requests) 개수를 버튼에 표시
-    private void UpdateScanRequestBadge()
+    // 수집기가 남긴 재스캔 요청(scan_requests) 개수를 버튼에 표시하고 건수를 돌려준다
+    private long UpdateScanRequestBadge()
     {
-        if (_scanning) return;
+        if (_scanning) return 0;
         long n = 0;
         try
         {
@@ -838,17 +851,36 @@ public partial class MainWindow : Window
         }
         BtnScan.Content = n > 0 ? $"지금 스캔 ({n})" : "지금 스캔";
         BtnScan.ToolTip = n > 0 ? $"수집기 재스캔 요청 {n}건 — 스캔하면 처리됩니다" : "전체 스캔 실행";
+        return n;
     }
 
-    // 스캔 성공 후 재스캔 요청을 소비한다 (수집기 버퍼 오버플로 요청)
-    private void TryClearScanRequests()
+    private long MaxScanRequestId()
     {
         try
         {
             using var conn = OpenDb();
             conn.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM scan_requests";
+            cmd.CommandText = "SELECT COALESCE(max(id),0) FROM scan_requests";
+            return Convert.ToInt64(cmd.ExecuteScalar() ?? 0);
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    // 스캔 시작 시점에 존재하던 재스캔 요청만 소비한다 (스캔 도중 새로 쌓인 요청은 보존)
+    private void TryClearScanRequests(long uptoId)
+    {
+        if (uptoId <= 0) return;
+        try
+        {
+            using var conn = OpenDb();
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM scan_requests WHERE id <= $id";
+            cmd.Parameters.AddWithValue("$id", uptoId);
             cmd.ExecuteNonQuery();
         }
         catch
@@ -857,7 +889,9 @@ public partial class MainWindow : Window
     }
 
     // home-db scan 을 백그라운드로 실행하고 끝나면 목록을 새로고침한다
-    private async void RunScan_Click(object sender, RoutedEventArgs e)
+    private async void RunScan_Click(object sender, RoutedEventArgs e) => await RunScanAsync();
+
+    private async System.Threading.Tasks.Task RunScanAsync()
     {
         if (_scanning) return;
         string exe = McpConfig.FindHomeDbExe();
@@ -867,6 +901,7 @@ public partial class MainWindow : Window
             return;
         }
         _scanning = true;
+        long requestUpto = MaxScanRequestId();
         BtnScan.IsEnabled = false;
         BtnScan.Content = "스캔 중...";
         TbStatus.Text = "스캔 실행 중... 완료되면 목록이 자동 갱신됩니다";
@@ -894,7 +929,7 @@ public partial class MainWindow : Window
             await p.WaitForExitAsync();
             if (p.ExitCode == 0)
             {
-                TryClearScanRequests();
+                TryClearScanRequests(requestUpto);
                 LoadData();
                 TbStatus.Text = "스캔 완료 · 목록 새로고침됨";
             }

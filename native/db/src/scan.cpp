@@ -538,12 +538,13 @@ void persist_subtree_node(Sqlite &db, SubtreeDir &node, long long inherit_pid, i
     folders_written++;
 
     if (track_files) {
+        Stmt ins(db,
+                 "INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at,scan_run_id)"
+                 " VALUES(?,?,?,?,?,1,?,?,?) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id,"
+                 " name=excluded.name,size_bytes=excluded.size_bytes,mtime=excluded.mtime,is_present=1,"
+                 " last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id");
         for (auto &f : node.direct_files) {
-            Stmt ins(db,
-                     "INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at,scan_run_id)"
-                     " VALUES(?,?,?,?,?,1,?,?,?) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id,"
-                     " name=excluded.name,size_bytes=excluded.size_bytes,mtime=excluded.mtime,is_present=1,"
-                     " last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id");
+            ins.reset();
             ins.i64(1, fid).text(2, utf8_from_w(f.path)).text(3, utf8_from_w(f.name)).i64(4, f.size)
                .text(5, f.mtime).text(6, ts).text(7, ts).i64(8, run_id);
             ins.done();
@@ -609,12 +610,13 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
         if (opt.track_files) {
             std::vector<SubtreeFile> direct;
             collect_direct_files(root, direct);
+            Stmt ins(db,
+                     "INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at,scan_run_id)"
+                     " VALUES(?,?,?,?,?,1,?,?,?) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id,"
+                     " name=excluded.name,size_bytes=excluded.size_bytes,mtime=excluded.mtime,is_present=1,"
+                     " last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id");
             for (auto &f : direct) {
-                Stmt ins(db,
-                         "INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at,scan_run_id)"
-                         " VALUES(?,?,?,?,?,1,?,?,?) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id,"
-                         " name=excluded.name,size_bytes=excluded.size_bytes,mtime=excluded.mtime,is_present=1,"
-                         " last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id");
+                ins.reset();
                 ins.i64(1, root_fid).text(2, utf8_from_w(f.path)).text(3, utf8_from_w(f.name)).i64(4, f.size)
                    .text(5, f.mtime).text(6, ts).text(7, ts).i64(8, run_id);
                 ins.done();

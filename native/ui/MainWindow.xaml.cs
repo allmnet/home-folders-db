@@ -913,15 +913,30 @@ public partial class MainWindow : Window
             if (top.Any(t => it.Path.StartsWith(DirPrefix(t.Path), StringComparison.OrdinalIgnoreCase))) continue;
             top.Add(it);
         }
-        // 자신 또는 추적 중인 하위 폴더가 사용 중이면 삭제하지 않는다
-        bool IsBusy(FolderItem it)
+        // 자신 또는 하위 폴더가 사용 중이면 삭제하지 않는다.
+        // DB 플래그(스캔 시점)에 더해 실행 중 프로세스·열린 파일을 지금 다시 확인한다.
+        var exes = InUseCheck.RunningExes();
+        string? BusyReason(FolderItem it)
         {
-            if (it.InUseNow) return true;
+            if (it.InUseNow) return $"{it.Name}: 사용 중 ({it.InUseBy})";
             string prefix = DirPrefix(it.Path);
-            return _all.Any(d => d.InUseNow && d.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+            var child = _all.FirstOrDefault(d => d.InUseNow && d.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+            if (child != null) return $"{child.Name}: 하위 폴더 사용 중 ({child.InUseBy})";
+            return InUseCheck.LiveBusy(it, exes);
         }
-        var blocked = top.Where(IsBusy).ToList();
-        var targets = top.Where(i => !IsBusy(i)).ToList();
+        var blocked = new List<FolderItem>();
+        var reasons = new List<string>();
+        var targets = new List<FolderItem>();
+        foreach (var it in top)
+        {
+            string? why = BusyReason(it);
+            if (why != null)
+            {
+                blocked.Add(it);
+                if (reasons.Count < 3) reasons.Add(why);
+            }
+            else targets.Add(it);
+        }
         if (targets.Count == 0)
         {
             TbStatus.Text = blocked.Count > 0 ? "선택 항목이 모두 사용 중(하위 폴더 포함)이라 보낼 수 없습니다" : "선택된 항목이 없습니다";
@@ -930,7 +945,10 @@ public partial class MainWindow : Window
         var ok = System.Windows.MessageBox.Show(
             $"{targets.Count}개 항목 ({FolderItem.Human(targets.Sum(i => i.SizeBytes))})을 휴지통으로 보낼까요?\n" +
             "휴지통에서 복원할 수 있습니다." +
-            (blocked.Count > 0 ? $"\n사용 중인 항목 {blocked.Count}개(하위 폴더 포함)는 제외됩니다." : ""),
+            (blocked.Count > 0
+                ? $"\n사용 중인 항목 {blocked.Count}개(하위 폴더 포함)는 제외됩니다." +
+                  (reasons.Count > 0 ? "\n - " + string.Join("\n - ", reasons) : "")
+                : ""),
             "확인", MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (ok != MessageBoxResult.Yes) return;
 

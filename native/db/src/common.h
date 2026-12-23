@@ -168,6 +168,7 @@ public:
     int (*bind_text)(sqlite3_stmt *, int, const char *, int, sqlite_destructor) = nullptr;
     int (*bind_int64)(sqlite3_stmt *, int, long long) = nullptr;
     int (*step)(sqlite3_stmt *) = nullptr;
+    int (*reset)(sqlite3_stmt *) = nullptr;
     int (*finalize)(sqlite3_stmt *) = nullptr;
     int (*exec)(sqlite3 *, const char *, int (*)(void *, int, char **, char **), void *, char **) = nullptr;
     const char *(*errmsg)(sqlite3 *) = nullptr;
@@ -199,6 +200,7 @@ public:
         bind_text = load<decltype(bind_text)>("sqlite3_bind_text");
         bind_int64 = load<decltype(bind_int64)>("sqlite3_bind_int64");
         step = load<decltype(step)>("sqlite3_step");
+        reset = load<decltype(reset)>("sqlite3_reset");
         finalize = load<decltype(finalize)>("sqlite3_finalize");
         exec = load<decltype(exec)>("sqlite3_exec");
         errmsg = load<decltype(errmsg)>("sqlite3_errmsg");
@@ -260,6 +262,10 @@ public:
     }
     bool step() { return db_.step(st_) == SQLITE_ROW_; }
     bool done() { return db_.step(st_) == SQLITE_DONE_; }
+    // 같은 SQL 을 여러 번 실행할 때 (파라미터는 매번 다시 바인딩해야 한다)
+    void reset() {
+        if (db_.reset) db_.reset(st_);
+    }
     long long col_i64(int i) { return db_.column_int64(st_, i); }
     bool col_null(int i) { return db_.column_type && db_.column_type(st_, i) == 5; }
     std::string col_text(int i) {

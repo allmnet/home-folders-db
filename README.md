@@ -192,7 +192,7 @@ Python 도구(`scan.py`, `query.py`, `mcp_server.py`)와 같은 DB·같은 결�
 | 경로 | 스택 | 역할 |
 |---|---|---|
 | `native/core` | C++ (Win32, 의존성 없음) | 상주 수집기 `home-usage.exe`: ReadDirectoryChangesW 이벤트 구동, Restart Manager 귀속, **ETW Kernel-File 읽기 추적**(관리자/서비스에서만, `--no-etw` 로 끔), IDLE 우선순위+EcoQoS, winsqlite3.dll 사용 |
-| `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세(하위 폴더 트리 펼침/접기), 휴지통 보내기, 트레이 아이콘(`--tray`), 설정 패널(예외 경로·서비스·트레이 자동 실행·subtree/개별 파일 추적)·UI 자동 시작 설정, "오래된 파일" 창(파일 추적 결과에서 N일 이상 접근 없는 파일 목록). 앱 아이콘 `app.ico`(파일 돋보기)를 exe/창/트레이에 공통 사용 |
+| `native/ui` | C# (WPF, .NET 8) | 후보 목록/필터/상세(하위 폴더 트리 펼침/접기), 휴지통 보내기(직전에 실행 중 프로세스·열린 파일 재확인), 트레이 아이콘(`--tray`), 설정 패널(예외 경로·서비스·트레이 자동 실행·subtree/개별 파일 추적)·UI 자동 시작 설정, "오래된 파일" 창(파일 추적 결과에서 N일 이상 접근 없는 파일 목록). 앱 아이콘 `app.ico`(파일 돋보기)를 exe/창/트레이에 공통 사용 |
 
 빌드:
 
@@ -262,10 +262,12 @@ LocalSystem 계정으로 돌기 때문에 `--root`(사용자 홈), `--db`, `--lo
 
 ```powershell
 python -m unittest discover -s tests -v
+# C++ home-db 통합 테스트 (subtree/개별 파일/stale/오래된 파일 목록/MCP)
+pwsh tests/test_native_subtree.ps1 -HomeDb native/db/build/Release/home-db.exe
 ```
 
 orphan 판정 규칙(사용중 제외·컨테이너 제외·exe 가드·스냅샷 확정)을 fixture DB로 고정한다.
-GitHub Actions(`.github/workflows/ci.yml`)가 Python 테스트, C++ 코어, C# UI 빌드를 모두 확인한다.
+GitHub Actions(`.github/workflows/ci.yml`)가 Python 테스트, C++ 통합 테스트, C++ 코어, C# UI 빌드를 모두 확인한다.
 
 ## Privacy / safety
 

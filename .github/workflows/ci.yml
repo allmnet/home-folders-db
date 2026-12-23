@@ -42,3 +42,7 @@ jobs:
         run: |
           cmake -S native/db -B native/db/build -A x64
           cmake --build native/db/build --config Release
+
+      - name: C++ DB integration test (subtree/files/stale)
+        shell: pwsh
+        run: ./tests/test_native_subtree.ps1 -HomeDb native/db/build/Release/home-db.exe

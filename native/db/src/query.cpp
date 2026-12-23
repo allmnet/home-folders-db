@@ -640,13 +640,17 @@ Json q_files(Sqlite &db, long long folder_id, const std::string &path, int limit
             " (SELECT group_concat(p.name || ' (x' || u.hits || ', ' || COALESCE(u.last_seen_at, u.first_seen_at) || ')', ', ')"
             "    FROM program_file_usage u JOIN programs p ON p.id=u.program_id WHERE u.file_id=fi.id) AS used_by"
             " FROM files fi WHERE ";
-        if (recursive && !folder_path.empty()) sql += "fi.folder_id=? OR fi.path LIKE ?";
+        if (recursive && !folder_path.empty())
+            // 폴더 트리에서 하위 폴더 id 를 구해 folder_id 로 조회한다 (path LIKE 는 NOCASE 인덱스를 못 탄다)
+            sql += "fi.folder_id IN (SELECT fo.id FROM folders fo WHERE lower(fo.path)=lower(?)"
+                   " OR (length(fo.path) > length(?) AND lower(substr(fo.path,1,length(?)+1)) = lower(?) || '\\'))";
         else sql += "fi.folder_id=?";
         sql += " ORDER BY fi.size_bytes DESC, fi.path LIMIT " + std::to_string(limit > 0 ? limit : 100);
         std::vector<Json> out;
         Stmt st(db, sql);
-        st.i64(1, fid);
-        if (recursive && !folder_path.empty()) st.text(2, folder_path + "\\%");
+        if (recursive && !folder_path.empty())
+            st.text(1, folder_path).text(2, folder_path).text(3, folder_path).text(4, folder_path);
+        else st.i64(1, fid);
         while (st.step()) out.push_back(row_json(db, st));
         return Json(out);
     } catch (const std::exception &e) {

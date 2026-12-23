@@ -212,6 +212,11 @@ public partial class MainWindow : Window
     // 뮤텍스 덕분에 이미 떠 있는 수집기와 겹칠 일도 없다.
     private void EnsureCollectorRunning()
     {
+        if (AppEnvironment.IsPackaged)
+        {
+            TbStatus.Text += " · 스토어 버전 (백그라운드 수집 서비스는 데스크톱 설치본에서)";
+            return;
+        }
         try
         {
             if (ServiceControl.Exists())
@@ -460,7 +465,14 @@ public partial class MainWindow : Window
         CbMcp.IsChecked = _mcpInitial = McpConfig.IsEnabled();
         string exe = AppConfig.FindCollectorExe();
         TbCollectorExe.Text = exe.Length > 0 ? exe : "";
-        TbSettingsStatus.Text = $"설정 파일: {AppConfig.ConfigPath}";
+        bool packaged = AppEnvironment.IsPackaged;
+        CbService.IsEnabled = !packaged;
+        BtnSvcStart.IsEnabled = !packaged;
+        BtnSvcStop.IsEnabled = !packaged;
+        CbTrayAutostart.IsEnabled = !packaged;
+        CbMcp.IsEnabled = !packaged;
+        TbSettingsStatus.Text = $"설정 파일: {AppConfig.ConfigPath}" +
+            (packaged ? " · 스토어 버전: 서비스·자동 시작·MCP 등록은 데스크톱 설치본에서 사용" : "");
     }
 
     private void AddExclude_Click(object sender, RoutedEventArgs e)
@@ -499,9 +511,10 @@ public partial class MainWindow : Window
             cfg.Excludes.Clear();
             foreach (var item in LbExcludes.Items) cfg.Excludes.Add(item?.ToString() ?? "");
             cfg.Save();
+            bool packaged = AppEnvironment.IsPackaged;
             string exe = TbCollectorExe.Text.Trim();
             // 실행 방식 통일: 레거시 수집기 로그온 자동시작(HKCU Run\home-usage)은 정리만 한다
-            AppConfig.ClearLegacyAutostart();
+            if (!packaged) AppConfig.ClearLegacyAutostart();
             bool trayOn = CbTrayAutostart.IsChecked == true;
             bool turnedOn = false;
             // 서비스를 새로 켜면 트레이 UI도 로그온 시 자동 실행되게 함께 등록한다
@@ -509,7 +522,7 @@ public partial class MainWindow : Window
             {
                 if (!trayOn) { trayOn = true; turnedOn = true; CbTrayAutostart.IsChecked = true; }
             }
-            AppConfig.SetUiAutostart(trayOn);
+            if (!packaged) AppConfig.SetUiAutostart(trayOn);
             string status = $"저장됨 · 예외 {cfg.Excludes.Count}개 · 트레이 자동 실행 {(trayOn ? "ON" : "OFF")}" +
                             $" · 하위 트리 {(cfg.SubtreeEnabled ? "ON" : "OFF")} · 파일 추적 {(cfg.TrackFiles ? "ON" : "OFF")}";
             if (turnedOn) status += " (서비스 켜짐으로 자동 등록)";
@@ -517,13 +530,13 @@ public partial class MainWindow : Window
                 status += " · 다음 스캔·수집기 재시작 후 적용";
 
             // MCP 활성화 토글: 켜면 OpenCode 설정에 등록되어 바로 사용 가능
-            if (CbMcp.IsChecked != _mcpInitial)
+            if (!packaged && CbMcp.IsChecked != _mcpInitial)
             {
                 status += " · " + McpConfig.SetEnabled(CbMcp.IsChecked == true, McpConfig.FindHomeDbExe(), cfg.DbPath);
                 _mcpInitial = CbMcp.IsChecked == true;
             }
             // 서비스 설치/제거: UAC 승인 창이 뜬다
-            if (CbService.IsChecked != _svcInitial)
+            if (!packaged && CbService.IsChecked != _svcInitial)
             {
                 if (exe.Length == 0) status += " · 서비스 변경 실패: 수집기 exe 경로 필요";
                 else

@@ -1,4 +1,4 @@
-# home-usage 수집기를 Windows 서비스로 설치한다.
+﻿# home-usage 수집기를 Windows 서비스로 설치한다.
 # 관리자 권한 PowerShell 에서 실행:
 #   .\install_service.ps1 -Database "C:\path\to\home_folders.db"
 # 제거: .\uninstall_service.ps1

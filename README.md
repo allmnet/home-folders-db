@@ -260,6 +260,17 @@ pwsh tests/test_native_subtree.ps1 -HomeDb native/db/build/Release/home-db.exe
 GitHub Actions(`.github/workflows/ci.yml`)가 C++ DB 도구·코어, C# UI 빌드와
 통합 테스트를 모두 확인한다.
 
+## Store (MSIX) 준비
+
+- `store/build_msix.ps1` — `dotnet publish`(win-x64, self-contained) + `home-db.exe`·아이콘 자산 포함 후 `MakeAppx`로 MSIX 생성, 선택적 서명.
+- `store/Package.appxmanifest` — Partner Center 에서 받은 Identity/Publisher 값을 치환하는 템플릿.
+- `store/PRIVACY.md` — 개인정보 처리방침 초안 (로컬 전용, 네트워크·텔레메트리 없음).
+- `store/LISTING.md` — 스토어 등록 문구(한/영), 스크린샷·심사 메모 제안.
+- `store/SUBMISSION_CHECKLIST.md` — 제출 절차와 MSIX 제약(서비스 설치 불가 등).
+
+MSIX 패키지는 전통적인 Windows 서비스를 설치할 수 없으므로, 스토어 빌드는 UI 중심으로
+제공하고 백그라운드 사용 추적이 필요한 사용자는 데스크톱 설치본을 쓰는 것을 전제로 한다.
+
 ## Privacy / safety
 
 - 스캔은 정션(reparse point)을 따라가지 않고, 자격증명 파일(`.ssh`, `.azure` 등)의
@@ -279,6 +290,7 @@ home-folders-db/
 │  ├─ db/                      home-db: 스캔·조회·MCP (C++)
 │  ├─ core/                    home-usage: 상주 수집기 + 서비스 스크립트 (C++)
 │  └─ ui/                      home-cleanup-ui: WPF UI (C#)
+├─ store/                      MSIX 매니페스트·빌드 스크립트·등록/개인정보 문서
 ├─ tests/test_native_subtree.ps1  C++ DB 통합 테스트
 └─ data/home_folders.db        실제 DB (gitignore, 스캔이 생성)
 ```

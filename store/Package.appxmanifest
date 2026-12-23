@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Microsoft Store(MSIX) 패키지 매니페스트 템플릿.
+  build_msix.ps1 이 __VERSION__ 등을 치환한다.
+  Partner Center 에서 앱을 예약하면 받는 값을 -IdentityName / -Publisher /
+  -PublisherDisplayName 로 넘기거나 아래 기본값을 바꾼다.
+-->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap rescap">
+
+  <Identity Name="__IDENTITY_NAME__"
+            Publisher="__PUBLISHER__"
+            Version="__VERSION__"
+            ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Home Cleanup</DisplayName>
+    <PublisherDisplayName>__PUBLISHER_DISPLAY_NAME__</PublisherDisplayName>
+    <Description>Home/AppData 폴더를 프로그램과 연결하고 정리 후보·사용 기록을 보여주는 로컬 도구</Description>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.22621.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="ko-KR" />
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application Id="HomeCleanup" Executable="home-cleanup-ui.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+          DisplayName="Home Cleanup"
+          Description="Home/AppData 폴더 정리 후보와 사용 기록을 보여주는 로컬 도구"
+          BackgroundColor="#0B1F3A"
+          Square150x150Logo="Assets\Square150x150Logo.png"
+          Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <!-- 전체 신뢰 데스크톱 앱(WPF). 파일 시스템 접근은 사용자 권한으로 동작한다. -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

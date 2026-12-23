@@ -313,19 +313,24 @@ bool read_file_utf8(const std::wstring &path, std::string &out) {
 
 // schema.sql 탐색: exe 폴더에서 위로 6단계(예: native/db/build/Release -> 레포 루트) + 현재 디렉터리 폴백.
 // 작업 디렉터리에만 의존하면 다른 위치에서 실행한 스캔이 조용히 스키마 없이 진행된다.
-bool load_schema(std::string &out) {
+// 실행 파일이 있는 디렉터리 (MSIX 처럼 CWD 가 다른 곳일 때 데이터 파일 탐색 기준)
+std::wstring exe_dir() {
     wchar_t buf[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n > 0) {
-        std::wstring dir(buf, n);
+    if (n == 0) return {};
+    std::wstring dir(buf, n);
+    size_t pos = dir.find_last_of(L'\\');
+    if (pos != std::wstring::npos) dir.resize(pos);
+    return dir;
+}
+
+bool load_schema(std::string &out) {
+    std::wstring dir = exe_dir();
+    for (int i = 0; i < 6 && !dir.empty(); ++i) {
+        if (read_file_utf8(dir + L"\\schema.sql", out)) return true;
         size_t pos = dir.find_last_of(L'\\');
-        if (pos != std::wstring::npos) dir.resize(pos);
-        for (int i = 0; i < 6 && !dir.empty(); ++i) {
-            if (read_file_utf8(dir + L"\\schema.sql", out)) return true;
-            pos = dir.find_last_of(L'\\');
-            if (pos == std::wstring::npos) break;
-            dir.resize(pos);
-        }
+        if (pos == std::wstring::npos) break;
+        dir.resize(pos);
     }
     return read_file_utf8(L"schema.sql", out);
 }
@@ -970,6 +975,15 @@ int cmd_scan(int argc, wchar_t **argv) {
         }
     }
     // 기본 추적 subtree: %LOCALAPPDATA%\copilot (ini 에 subtree= 가 있으면 그 목록 사용)
+    // exe 옆에 함께 배포된 데이터 파일(MSIX 등)을 현재 디렉터리 대신 찾는다
+    auto resolve_near_exe = [](std::wstring &p) {
+        if (p.find(L'\\') != std::wstring::npos) return;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+        std::wstring alt = exe_dir() + L"\\" + p;
+        if (GetFileAttributesW(alt.c_str()) != INVALID_FILE_ATTRIBUTES) p = alt;
+    };
+    resolve_near_exe(opt.mappings);
+    resolve_near_exe(opt.local_mappings);
     if (opt.subtree_enabled && opt.subtrees.empty()) {
         std::wstring local = env_w(L"LOCALAPPDATA");
         if (!local.empty()) opt.subtrees.push_back(local + L"\\copilot");

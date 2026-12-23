@@ -1,4 +1,4 @@
-# home-usage 서비스를 중지하고 제거한다 (관리자 권한 필요).
+﻿# home-usage 서비스를 중지하고 제거한다 (관리자 권한 필요).
 # Program Files 에 복사해 둔 바이너리도 함께 지운다.
 param([string]$Name = 'home-usage')
 

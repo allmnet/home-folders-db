@@ -9,6 +9,17 @@
     <AssemblyName>home-cleanup-ui</AssemblyName>
     <RootNamespace>HomeCleanupUi</RootNamespace>
     <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- 스토어/MSIX 패키지 버전은 store\build_msix.ps1 -Version 으로도 덮어쓸 수 있다 -->
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>Home Cleanup</Product>
+    <AssemblyTitle>Home Cleanup</AssemblyTitle>
+    <Company>allmnet</Company>
+    <Description>Home/AppData 폴더를 프로그램과 연결하고 정리 후보·사용 기록을 보여주는 로컬 도구</Description>
+    <Copyright>MIT License</Copyright>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="app.ico" />

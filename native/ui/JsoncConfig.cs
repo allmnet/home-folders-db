@@ -111,6 +111,9 @@ public static class McpConfig
 
     public static string FindHomeDbExe()
     {
+        // MSIX 등으로 UI 와 함께 배포된 경우 같은 폴더에 있다
+        string local = Path.Combine(AppContext.BaseDirectory, "home-db.exe");
+        if (File.Exists(local)) return local;
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
         {

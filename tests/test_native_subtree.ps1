@@ -1,4 +1,4 @@
-# native home-db 통합 테스트: subtree 폴더/개별 파일 추적, stale 판정, 오래된 파일 목록
+﻿# native home-db 통합 테스트: subtree 폴더/개별 파일 추적, stale 판정, 오래된 파일 목록
 # 사용: pwsh tests/test_native_subtree.ps1 -HomeDb native/db/build/Release/home-db.exe
 param(
     [string]$HomeDb = "native/db/build/Release/home-db.exe"

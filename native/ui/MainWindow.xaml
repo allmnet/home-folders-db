@@ -29,6 +29,7 @@
         <!-- DB 경로는 자동으로 찾으므로 화면에 노출하지 않는다 -->
         <DockPanel Grid.Row="0" Margin="0,0,0,2">
             <Button DockPanel.Dock="Right" Content="새로고침" Width="90" Click="Refresh_Click"/>
+            <Button x:Name="BtnScan" DockPanel.Dock="Right" Content="지금 스캔" Width="96" Margin="0,0,6,0" Click="RunScan_Click"/>
             <Button DockPanel.Dock="Right" Content="오래된 파일" Width="96" Margin="0,0,6,0" Click="OpenStaleFiles_Click"/>
             <Button DockPanel.Dock="Right" Content="모두 접기" Width="80" Margin="0,0,6,0" Click="CollapseAll_Click"/>
             <Button DockPanel.Dock="Right" Content="모두 펼치기" Width="90" Margin="0,0,6,0" Click="ExpandAll_Click"/>

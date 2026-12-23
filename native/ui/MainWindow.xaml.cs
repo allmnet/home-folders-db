@@ -162,6 +162,8 @@ public partial class MainWindow : Window
     private readonly List<FolderItem> _roots = new();
     private readonly Dictionary<string, bool> _expandState = new(StringComparer.OrdinalIgnoreCase); // 사용자가 펼침/접기 한 상태
     private readonly DispatcherTimer _searchDebounce = new() { Interval = TimeSpan.FromMilliseconds(200) };
+    private readonly DispatcherTimer _scanRequestTimer = new() { Interval = TimeSpan.FromMinutes(1) };
+    private bool _scanning;
     private long _totalDedupBytes; // 전체 합계(부모 안에 포함된 자식 폴더 크기는 제외)
     private string _dbPath = "";
     private bool _ready; // XAML 초기화 중 이벤트가 먼저 오는 것을 막는다
@@ -185,9 +187,12 @@ public partial class MainWindow : Window
         CbExcludeInUse.IsChecked = cfg.FilterExcludeInUse;
         TbSearch.Text = cfg.FilterSearch;
         _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); ApplyFilters(); };
+        _scanRequestTimer.Tick += (_, _) => UpdateScanRequestBadge();
+        _scanRequestTimer.Start();
         Grid.ItemsSource = _view;
         _ready = true;
         LoadData();
+        UpdateScanRequestBadge();
         InitTray();
         EnsureCollectorRunning();
     }
@@ -815,6 +820,102 @@ public partial class MainWindow : Window
     private void OpenStaleFiles_Click(object sender, RoutedEventArgs e) =>
         new StaleFilesWindow(_dbPath) { Owner = this }.Show();
 
+    // 수집기가 남긴 재스캔 요청(scan_requests) 개수를 버튼에 표시
+    private void UpdateScanRequestBadge()
+    {
+        if (_scanning) return;
+        long n = 0;
+        try
+        {
+            using var conn = OpenDb();
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT count(*) FROM scan_requests";
+            n = Convert.ToInt64(cmd.ExecuteScalar() ?? 0);
+        }
+        catch
+        {
+        }
+        BtnScan.Content = n > 0 ? $"지금 스캔 ({n})" : "지금 스캔";
+        BtnScan.ToolTip = n > 0 ? $"수집기 재스캔 요청 {n}건 — 스캔하면 처리됩니다" : "전체 스캔 실행";
+    }
+
+    // 스캔 성공 후 재스캔 요청을 소비한다 (수집기 버퍼 오버플로 요청)
+    private void TryClearScanRequests()
+    {
+        try
+        {
+            using var conn = OpenDb();
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM scan_requests";
+            cmd.ExecuteNonQuery();
+        }
+        catch
+        {
+        }
+    }
+
+    // home-db scan 을 백그라운드로 실행하고 끝나면 목록을 새로고침한다
+    private async void RunScan_Click(object sender, RoutedEventArgs e)
+    {
+        if (_scanning) return;
+        string exe = McpConfig.FindHomeDbExe();
+        if (exe.Length == 0 || !File.Exists(exe))
+        {
+            TbStatus.Text = "home-db.exe를 찾을 수 없습니다 (native\\db\\build\\Release 에 빌드)";
+            return;
+        }
+        _scanning = true;
+        BtnScan.IsEnabled = false;
+        BtnScan.Content = "스캔 중...";
+        TbStatus.Text = "스캔 실행 중... 완료되면 목록이 자동 갱신됩니다";
+        try
+        {
+            var psi = new ProcessStartInfo(exe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add("scan");
+            psi.ArgumentList.Add("--config");
+            psi.ArgumentList.Add(AppConfig.ConfigPath);
+            psi.ArgumentList.Add("--db");
+            psi.ArgumentList.Add(_dbPath);
+            using var p = new Process { StartInfo = psi };
+            var log = new System.Text.StringBuilder();
+            p.OutputDataReceived += (_, ev) => { if (ev.Data != null) log.AppendLine(ev.Data); };
+            p.ErrorDataReceived += (_, ev) => { if (ev.Data != null) log.AppendLine(ev.Data); };
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            await p.WaitForExitAsync();
+            if (p.ExitCode == 0)
+            {
+                TryClearScanRequests();
+                LoadData();
+                TbStatus.Text = "스캔 완료 · 목록 새로고침됨";
+            }
+            else
+            {
+                var tail = log.ToString().Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).TakeLast(3);
+                TbStatus.Text = $"스캔 실패 (exit {p.ExitCode}) · {string.Join(" | ", tail)}";
+            }
+        }
+        catch (Exception ex)
+        {
+            TbStatus.Text = "스캔 실행 실패: " + ex.Message;
+        }
+        finally
+        {
+            _scanning = false;
+            BtnScan.IsEnabled = true;
+            UpdateScanRequestBadge();
+        }
+    }
+
     private void Grid_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         int selected = Grid.SelectedItems.Count;
@@ -897,8 +998,9 @@ public partial class MainWindow : Window
 
     private static string DirPrefix(string path) => path.TrimEnd('\\') + "\\";
 
-    private void DeleteSelected_Click(object sender, RoutedEventArgs e)
+    private async void DeleteSelected_Click(object sender, RoutedEventArgs e)
     {
+        if (!BtnDelete.IsEnabled) return; // 사용 중 확인 중 재진입 방지
         var items = Grid.SelectedItems.Cast<FolderItem>().ToList();
         if (items.Count == 0)
         {
@@ -915,27 +1017,53 @@ public partial class MainWindow : Window
         }
         // 자신 또는 하위 폴더가 사용 중이면 삭제하지 않는다.
         // DB 플래그(스캔 시점)에 더해 실행 중 프로세스·열린 파일을 지금 다시 확인한다.
-        var exes = InUseCheck.RunningExes();
-        string? BusyReason(FolderItem it)
-        {
-            if (it.InUseNow) return $"{it.Name}: 사용 중 ({it.InUseBy})";
-            string prefix = DirPrefix(it.Path);
-            var child = _all.FirstOrDefault(d => d.InUseNow && d.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-            if (child != null) return $"{child.Name}: 하위 폴더 사용 중 ({child.InUseBy})";
-            return InUseCheck.LiveBusy(it, exes);
-        }
+        // (프로세스 열거·Restart Manager 호출이 느릴 수 있어 UI 스레드 밖에서 수행)
+        BtnDelete.IsEnabled = false;
+        TbStatus.Text = "삭제 전 사용 중 여부 확인 중...";
         var blocked = new List<FolderItem>();
         var reasons = new List<string>();
         var targets = new List<FolderItem>();
-        foreach (var it in top)
+        try
         {
-            string? why = BusyReason(it);
-            if (why != null)
+            (blocked, reasons, targets) = await Task.Run(() =>
             {
-                blocked.Add(it);
-                if (reasons.Count < 3) reasons.Add(why);
-            }
-            else targets.Add(it);
+                var exes = InUseCheck.RunningExes();
+                var blocked = new List<FolderItem>();
+                var reasons = new List<string>();
+                var targets = new List<FolderItem>();
+                foreach (var it in top)
+                {
+                    string? why;
+                    if (it.InUseNow)
+                    {
+                        why = $"{it.Name}: 사용 중 ({it.InUseBy})";
+                    }
+                    else
+                    {
+                        string prefix = DirPrefix(it.Path);
+                        var child = _all.FirstOrDefault(d => d.InUseNow &&
+                            d.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                        if (child != null) why = $"{child.Name}: 하위 폴더 사용 중 ({child.InUseBy})";
+                        else why = InUseCheck.LiveBusy(it, exes);
+                    }
+                    if (why != null)
+                    {
+                        blocked.Add(it);
+                        if (reasons.Count < 3) reasons.Add(why);
+                    }
+                    else targets.Add(it);
+                }
+                return (blocked, reasons, targets);
+            });
+        }
+        catch (Exception ex)
+        {
+            TbStatus.Text = "사용 중 확인 실패: " + ex.Message;
+            return;
+        }
+        finally
+        {
+            BtnDelete.IsEnabled = true;
         }
         if (targets.Count == 0)
         {

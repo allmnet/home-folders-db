@@ -940,7 +940,8 @@ public partial class MainWindow : Window
         conn.Open();
         foreach (var it in targets)
         {
-            if (!it.Path.StartsWith(Home, StringComparison.OrdinalIgnoreCase))
+            if (!it.Path.Equals(Home, StringComparison.OrdinalIgnoreCase) &&
+                !it.Path.StartsWith(Home + "\\", StringComparison.OrdinalIgnoreCase))
             {
                 errors.Add($"{it.Path} (허용 범위 밖)");
                 continue;

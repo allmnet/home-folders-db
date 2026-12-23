@@ -250,6 +250,7 @@ static std::wstring lower_w(std::wstring s) {
 
 // 사용 기록에서 제외할 잡음 프로세스: 자기 도구, 보안/인덱서, 시스템 작업, 이름 미확인 pid.
 // 이런 프로세스의 읽기는 "사용자가 그 폴더를 썼다"는 뜻이 아니다.
+// (native/db/src/scan.cpp 의 kNoisePrograms 목록과 같게 유지)
 static bool is_noise_exe(const std::wstring &exe) {
     std::wstring n = lower_w(exe);
     static const wchar_t *noise[] = {
@@ -429,7 +430,8 @@ public:
                 "CREATE TABLE IF NOT EXISTS program_folder_usage ("
                 " program_id INTEGER NOT NULL, folder_id INTEGER NOT NULL,"
                 " first_seen_at TEXT NOT NULL, last_seen_at TEXT, hits INTEGER NOT NULL DEFAULT 0,"
-                " PRIMARY KEY (program_id, folder_id));")
+                " PRIMARY KEY (program_id, folder_id));"
+                " CREATE INDEX IF NOT EXISTS idx_program_folder_usage_folder ON program_folder_usage(folder_id);")
             || !db_.run("CREATE TABLE IF NOT EXISTS scan_requests ("
                         " id INTEGER PRIMARY KEY, kind TEXT NOT NULL, requested_at TEXT NOT NULL, note TEXT);")
             || !db_.run(
@@ -441,7 +443,8 @@ public:
                 " CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id, is_present);"
                 " CREATE TABLE IF NOT EXISTS program_file_usage ("
                 " program_id INTEGER NOT NULL, file_id INTEGER NOT NULL, first_seen_at TEXT NOT NULL,"
-                " last_seen_at TEXT, hits INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (program_id, file_id));"))
+                " last_seen_at TEXT, hits INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (program_id, file_id));"
+                " CREATE INDEX IF NOT EXISTS idx_program_file_usage_file ON program_file_usage(file_id);"))
             return false;
         file_tracking_ = opt_.track_files && opt_.subtree_enabled && !opt_.subtrees.empty();
         subtree_roots_low_ = opt_.subtrees;

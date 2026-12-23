@@ -154,6 +154,7 @@ CREATE TABLE IF NOT EXISTS program_folder_usage (
     hits          INTEGER NOT NULL DEFAULT 0, -- --usage-detail 로만 증가
     PRIMARY KEY (program_id, folder_id)
 );
+CREATE INDEX IF NOT EXISTS idx_program_folder_usage_folder ON program_folder_usage(folder_id);
 
 -- ---------------------------------------------------------------- 개별 파일 추적 (opt-in)
 -- 기본은 폴더 단위 집계만 저장한다. `track_files=1` (UI 토글)일 때만
@@ -180,6 +181,7 @@ CREATE TABLE IF NOT EXISTS program_file_usage (
     hits          INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (program_id, file_id)
 );
+CREATE INDEX IF NOT EXISTS idx_program_file_usage_file ON program_file_usage(file_id);
 
 -- 스캔 시 계산한 삭제 후보 판정 캐시 (UI/CLI가 같은 결과를 조회하도록)
 CREATE TABLE IF NOT EXISTS folder_flags (

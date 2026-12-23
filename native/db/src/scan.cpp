@@ -513,6 +513,7 @@ std::unique_ptr<SubtreeDir> scan_tree_dir(const std::wstring &dir, const std::ws
 void persist_subtree_node(Sqlite &db, SubtreeDir &node, long long inherit_pid, int inherit_conf,
                           const std::wstring &root_name, const std::string &ts, long long run_id,
                           bool track_files, std::set<std::wstring> &seen_paths,
+                          std::set<std::wstring> &scanned_dirs,
                           long long &folders_written, long long &files_written) {
     std::string kind = classify_kind(node.name, "appdata_local", true);
     std::string action = classify_action(kind, "subtree", false, node.stats.newest, node.stats.size);
@@ -533,6 +534,7 @@ void persist_subtree_node(Sqlite &db, SubtreeDir &node, long long inherit_pid, i
         link(db, fid, inherit_pid, inherit_conf, "parent_inherit",
              "subtree " + utf8_from_w(root_name) + " parent=" + utf8_from_w(node.parent_path), ts);
     seen_paths.insert(lower_w(node.path));
+    scanned_dirs.insert(lower_w(node.path)); // 이 디렉터리는 실제로 훑었다 (파일 stale 판정용)
     folders_written++;
 
     if (track_files) {
@@ -550,7 +552,7 @@ void persist_subtree_node(Sqlite &db, SubtreeDir &node, long long inherit_pid, i
     }
     for (auto &ch : node.children)
         persist_subtree_node(db, *ch, inherit_pid, inherit_conf, root_name, ts, run_id, track_files,
-                             seen_paths, folders_written, files_written);
+                             seen_paths, scanned_dirs, folders_written, files_written);
 }
 
 void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, long long run_id,
@@ -562,6 +564,7 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
     if (opt.subtrees.empty()) return;
     bool tx = db.run("BEGIN IMMEDIATE;");
     long long folders_written = 0, files_written = 0;
+    std::set<std::wstring> scanned_dirs; // 이번 스캔에서 실제로 훑은 subtree 디렉터리
     for (auto &raw : opt.subtrees) {
         std::wstring root = clean_dir_path(raw);
         if (root.empty()) continue;
@@ -589,6 +592,7 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
         }
         if (root_fid <= 0) continue;
         seen_paths.insert(root_low);
+        scanned_dirs.insert(root_low);
         {
             Stmt sel(db, "SELECT program_id, confidence FROM folder_programs WHERE folder_id=?"
                          " ORDER BY confidence DESC, program_id LIMIT 1");
@@ -637,7 +641,7 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
             auto node = scan_tree_dir(cpath, cname, root, opt.track_files, 0);
             if (!node) continue;
             persist_subtree_node(db, *node, root_pid, inherit_conf, root_name, ts, run_id, opt.track_files,
-                                 seen_paths, folders_written, files_written);
+                                 seen_paths, scanned_dirs, folders_written, files_written);
         }
     }
     if (opt.track_files) {
@@ -652,7 +656,7 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
         long long marked = 0;
         for (auto &[id, low] : missing) {
             size_t slash = low.find_last_of(L'\\');
-            if (slash == std::wstring::npos || !seen_paths.count(low.substr(0, slash))) continue;
+            if (slash == std::wstring::npos || !scanned_dirs.count(low.substr(0, slash))) continue;
             Stmt up(db, "UPDATE files SET is_present=0 WHERE id=?");
             up.i64(1, id);
             up.done();
@@ -671,20 +675,32 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
 
 // 사용 기록에서 제외할 잡음 프로세스: 자기 도구, 보안/인덱서, 시스템 작업, 이름 미확인 pid.
 // 이런 프로세스가 파일을 읽었다고 해서 "사용자가 그 폴더를 썼다"는 뜻은 아니다.
+// (native/core/src/main.cpp 의 is_noise_exe 목록과 같게 유지)
+static const wchar_t *kNoisePrograms[] = {
+    L"home-db.exe", L"home-usage.exe", L"home-cleanup-ui.exe",
+    L"msmpeng.exe", L"searchindexer.exe", L"searchprotocolhost.exe", L"searchfilterhost.exe",
+    L"svchost.exe", L"taskhostw.exe", L"ctfmon.exe", L"dllhost.exe", L"tiworker.exe",
+    L"srtasks.exe", L"wmiprvse.exe", L"lsass.exe", L"csrss.exe", L"wininit.exe",
+    L"services.exe", L"winlogon.exe", L"smss.exe", L"fontdrvhost.exe", L"dwm.exe",
+    L"conhost.exe", L"backgroundtaskhost.exe", L"runtimebroker.exe",
+    L"system", L"registry", L"system idle process",
+};
+
 static bool is_noise_program(const std::wstring &name) {
     std::wstring n = lower_w(name);
-    static const wchar_t *noise[] = {
-        L"home-db.exe", L"home-usage.exe", L"home-cleanup-ui.exe",
-        L"msmpeng.exe", L"searchindexer.exe", L"searchprotocolhost.exe", L"searchfilterhost.exe",
-        L"svchost.exe", L"taskhostw.exe", L"ctfmon.exe", L"dllhost.exe", L"tiworker.exe",
-        L"srtasks.exe", L"wmiprvse.exe", L"lsass.exe", L"csrss.exe", L"wininit.exe",
-        L"services.exe", L"winlogon.exe", L"smss.exe", L"fontdrvhost.exe", L"dwm.exe",
-        L"conhost.exe", L"backgroundtaskhost.exe", L"runtimebroker.exe",
-        L"system", L"registry", L"system idle process",
-    };
-    for (auto *p : noise)
+    for (auto *p : kNoisePrograms)
         if (n == p) return true;
     return n.rfind(L"pid-", 0) == 0;
+}
+
+// SQL IN (...) 용 작은따옴표 목록
+static std::string noise_program_sql_list() {
+    std::string s;
+    for (auto *p : kNoisePrograms) {
+        if (!s.empty()) s += ",";
+        s += "'" + utf8_from_w(p) + "'";
+    }
+    return s;
 }
 
 // 폴더의 최근 파일들을 Restart Manager 로 조회해 '지금 사용 중' 여부를 기록한다.
@@ -1230,21 +1246,19 @@ int cmd_scan(int argc, wchar_t **argv) {
         for (const char *t : {"program_seen_runs", "folder_seen_runs", "folder_program_seen_runs"})
             db.run(std::string("DELETE FROM ") + t +
                    " WHERE scan_run_id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
+        // scan_runs 를 지우기 전에 folders/files 의 참조를 끊는다 (folders.scan_run_id FK)
+        db.run("UPDATE folders SET scan_run_id=NULL WHERE scan_run_id IS NOT NULL"
+               " AND scan_run_id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
+        db.run("UPDATE files SET scan_run_id=NULL WHERE scan_run_id IS NOT NULL"
+               " AND scan_run_id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
         db.run("DELETE FROM scan_runs WHERE id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
         // 잡음 프로그램(자기 도구·보안/인덱서·시스템 작업·이름 미확인 pid)의 과거 사용 기록 제거:
         // "마지막 사용"을 오염시킨다
+        std::string noise = noise_program_sql_list();
         db.run("DELETE FROM program_file_usage WHERE program_id IN (SELECT id FROM programs WHERE"
-               " lower(name) IN ('home-db.exe','home-usage.exe','home-cleanup-ui.exe','msmpeng.exe','searchindexer.exe',"
-               "'searchprotocolhost.exe','searchfilterhost.exe','svchost.exe','taskhostw.exe','ctfmon.exe','dllhost.exe',"
-               "'tiworker.exe','srtasks.exe','wmiprvse.exe','lsass.exe','csrss.exe','wininit.exe','services.exe',"
-               "'winlogon.exe','smss.exe','fontdrvhost.exe','dwm.exe','conhost.exe','backgroundtaskhost.exe','runtimebroker.exe')"
-               " OR name LIKE 'pid-%')");
+               " lower(name) IN (" + noise + ") OR name LIKE 'pid-%')");
         db.run("DELETE FROM program_folder_usage WHERE program_id IN (SELECT id FROM programs WHERE"
-               " lower(name) IN ('home-db.exe','home-usage.exe','home-cleanup-ui.exe','msmpeng.exe','searchindexer.exe',"
-               "'searchprotocolhost.exe','searchfilterhost.exe','svchost.exe','taskhostw.exe','ctfmon.exe','dllhost.exe',"
-               "'tiworker.exe','srtasks.exe','wmiprvse.exe','lsass.exe','csrss.exe','wininit.exe','services.exe',"
-               "'winlogon.exe','smss.exe','fontdrvhost.exe','dwm.exe','conhost.exe','backgroundtaskhost.exe','runtimebroker.exe')"
-               " OR name LIKE 'pid-%')");
+               " lower(name) IN (" + noise + ") OR name LIKE 'pid-%')");
     }
     logf("[done] folders=%lld linked=%lld unknown=%lld", fcount, linked, fcount - linked);
     return 0;

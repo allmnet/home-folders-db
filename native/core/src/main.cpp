@@ -248,6 +248,24 @@ static std::wstring lower_w(std::wstring s) {
     return s;
 }
 
+// 사용 기록에서 제외할 잡음 프로세스: 자기 도구, 보안/인덱서, 시스템 작업, 이름 미확인 pid.
+// 이런 프로세스의 읽기는 "사용자가 그 폴더를 썼다"는 뜻이 아니다.
+static bool is_noise_exe(const std::wstring &exe) {
+    std::wstring n = lower_w(exe);
+    static const wchar_t *noise[] = {
+        L"home-db.exe", L"home-usage.exe", L"home-cleanup-ui.exe",
+        L"msmpeng.exe", L"searchindexer.exe", L"searchprotocolhost.exe", L"searchfilterhost.exe",
+        L"svchost.exe", L"taskhostw.exe", L"ctfmon.exe", L"dllhost.exe", L"tiworker.exe",
+        L"srtasks.exe", L"wmiprvse.exe", L"lsass.exe", L"csrss.exe", L"wininit.exe",
+        L"services.exe", L"winlogon.exe", L"smss.exe", L"fontdrvhost.exe", L"dwm.exe",
+        L"conhost.exe", L"backgroundtaskhost.exe", L"runtimebroker.exe",
+        L"system", L"registry", L"system idle process",
+    };
+    for (auto *p : noise)
+        if (n == p) return true;
+    return n.rfind(L"pid-", 0) == 0; // exe 이름 조회에 실패한 프로세스
+}
+
 static std::wstring exe_of_process(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return {};
@@ -510,6 +528,7 @@ public:
         std::string ts = now_iso();
         size_t recorded = 0, files_recorded = 0;
         for (auto &[exe, file] : batch) {
+            if (is_noise_exe(exe)) continue;
             std::wstring low = lower_w(file);
             const FolderRow *f = match_folder(low);
             if (!f) continue;
@@ -608,6 +627,7 @@ public:
                 }
             }
             for (auto &prog : programs) {
+                if (is_noise_exe(prog)) continue;
                 long long pid = ensure_program(prog, ts);
                 if (pid > 0 && record_usage(pid, folder_id, ts)) ++recorded;
                 if (pid > 0)
@@ -851,6 +871,13 @@ static void fo_store(unsigned long long key, const std::wstring &path) {
     }
 }
 
+// 같은 FileObject 는 파일을 닫으면 커널이 재사용한다.
+// 범위 밖 파일이 이 핸들을 재사용하면 예전 경로 매핑을 지워야 잘못된 귀속이 없다.
+static void fo_remove(unsigned long long key) {
+    auto it = g_fo_names.find(key);
+    if (it != g_fo_names.end()) it->second.clear(); // 순서 큐는 그대로 두고 빈 값으로 무효화
+}
+
 static void WINAPI etw_callback(PEVENT_RECORD rec) {
     try {
         InterlockedIncrement64(&g_etw_callbacks); // pid 가드 이전: 수신 콜백 수
@@ -896,10 +923,13 @@ static void WINAPI etw_callback(PEVENT_RECORD rec) {
 
         if (id == 12) {
             // Create: 감시 범위 안 파일의 경로를 FileObject 에 기억한다 (예외 경로는 버린다)
-            if (file.empty()) return;
+            if (file.empty()) { fo_remove(file_object); return; }
             std::wstring dos = dos_from_device(file);
             std::wstring low = lower_w(dos);
-            if (!etw_path_in_scope(low)) return;
+            if (!etw_path_in_scope(low)) {
+                fo_remove(file_object); // 범위 밖 파일로 핸들이 재사용됨 -> 이전 매핑 무효화
+                return;
+            }
             fo_store(file_object, dos);
             InterlockedIncrement64(&g_etw_creates_scope);
             return;
@@ -907,7 +937,7 @@ static void WINAPI etw_callback(PEVENT_RECORD rec) {
 
         // Read: FileObject 로 경로를 찾아 읽은 프로세스에 귀속한다
         auto it = g_fo_names.find(file_object);
-        if (it == g_fo_names.end()) { InterlockedIncrement64(&g_etw_read_miss); return; }
+        if (it == g_fo_names.end() || it->second.empty()) { InterlockedIncrement64(&g_etw_read_miss); return; }
         InterlockedIncrement64(&g_etw_read_hit);
         // 캐시된 경로도 범위/예외를 다시 확인 (감시 루트/예외는 정적이지만 안전하게)
         if (!etw_path_in_scope(lower_w(it->second))) return;

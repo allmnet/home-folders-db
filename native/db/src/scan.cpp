@@ -669,6 +669,24 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
 
 } // namespace
 
+// 사용 기록에서 제외할 잡음 프로세스: 자기 도구, 보안/인덱서, 시스템 작업, 이름 미확인 pid.
+// 이런 프로세스가 파일을 읽었다고 해서 "사용자가 그 폴더를 썼다"는 뜻은 아니다.
+static bool is_noise_program(const std::wstring &name) {
+    std::wstring n = lower_w(name);
+    static const wchar_t *noise[] = {
+        L"home-db.exe", L"home-usage.exe", L"home-cleanup-ui.exe",
+        L"msmpeng.exe", L"searchindexer.exe", L"searchprotocolhost.exe", L"searchfilterhost.exe",
+        L"svchost.exe", L"taskhostw.exe", L"ctfmon.exe", L"dllhost.exe", L"tiworker.exe",
+        L"srtasks.exe", L"wmiprvse.exe", L"lsass.exe", L"csrss.exe", L"wininit.exe",
+        L"services.exe", L"winlogon.exe", L"smss.exe", L"fontdrvhost.exe", L"dwm.exe",
+        L"conhost.exe", L"backgroundtaskhost.exe", L"runtimebroker.exe",
+        L"system", L"registry", L"system idle process",
+    };
+    for (auto *p : noise)
+        if (n == p) return true;
+    return n.rfind(L"pid-", 0) == 0;
+}
+
 // 폴더의 최근 파일들을 Restart Manager 로 조회해 '지금 사용 중' 여부를 기록한다.
 void hdb::mark_in_use(Sqlite &db, long long fid, const std::wstring &path,
                       const std::vector<std::wstring> &probe_files, const std::string &ts, bool usage_detail) {
@@ -697,6 +715,11 @@ void hdb::mark_in_use(Sqlite &db, long long fid, const std::wstring &path,
     std::set<std::wstring> users;
     for (size_t i = 0; i < probe_files.size() && i < 3 && users.empty(); ++i)
         for (auto &u : processes_using(probe_files[i])) users.insert(u);
+    for (auto it = users.begin(); it != users.end();)
+    {
+        if (is_noise_program(*it)) it = users.erase(it);
+        else ++it;
+    }
     std::string joined;
     for (auto &u : users) {
         if (!joined.empty()) joined += ",";
@@ -1208,6 +1231,20 @@ int cmd_scan(int argc, wchar_t **argv) {
             db.run(std::string("DELETE FROM ") + t +
                    " WHERE scan_run_id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
         db.run("DELETE FROM scan_runs WHERE id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
+        // 잡음 프로그램(자기 도구·보안/인덱서·시스템 작업·이름 미확인 pid)의 과거 사용 기록 제거:
+        // "마지막 사용"을 오염시킨다
+        db.run("DELETE FROM program_file_usage WHERE program_id IN (SELECT id FROM programs WHERE"
+               " lower(name) IN ('home-db.exe','home-usage.exe','home-cleanup-ui.exe','msmpeng.exe','searchindexer.exe',"
+               "'searchprotocolhost.exe','searchfilterhost.exe','svchost.exe','taskhostw.exe','ctfmon.exe','dllhost.exe',"
+               "'tiworker.exe','srtasks.exe','wmiprvse.exe','lsass.exe','csrss.exe','wininit.exe','services.exe',"
+               "'winlogon.exe','smss.exe','fontdrvhost.exe','dwm.exe','conhost.exe','backgroundtaskhost.exe','runtimebroker.exe')"
+               " OR name LIKE 'pid-%')");
+        db.run("DELETE FROM program_folder_usage WHERE program_id IN (SELECT id FROM programs WHERE"
+               " lower(name) IN ('home-db.exe','home-usage.exe','home-cleanup-ui.exe','msmpeng.exe','searchindexer.exe',"
+               "'searchprotocolhost.exe','searchfilterhost.exe','svchost.exe','taskhostw.exe','ctfmon.exe','dllhost.exe',"
+               "'tiworker.exe','srtasks.exe','wmiprvse.exe','lsass.exe','csrss.exe','wininit.exe','services.exe',"
+               "'winlogon.exe','smss.exe','fontdrvhost.exe','dwm.exe','conhost.exe','backgroundtaskhost.exe','runtimebroker.exe')"
+               " OR name LIKE 'pid-%')");
     }
     logf("[done] folders=%lld linked=%lld unknown=%lld", fcount, linked, fcount - linked);
     return 0;

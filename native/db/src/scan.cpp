@@ -1,4 +1,4 @@
-// home-db scan: Home/AppData 폴더 -> 프로그램 연결 DB 수집기 (scan.py 의 C++ 포팅)
+// home-db scan: Home/AppData 폴더 -> 프로그램 연결 DB 수집기
 #include "common.h"
 
 #include <tlhelp32.h>
@@ -134,6 +134,12 @@ std::wstring norm_w(const std::wstring &in) {
 }
 
 // ------------------------------------------------------------------ 폴더 스캔
+// 대소문자 무시 접미사 비교 (할당 없이 .exe 판정)
+static bool ends_with_ci(const wchar_t *s, const wchar_t *suffix) {
+    size_t n = wcslen(s), m = wcslen(suffix);
+    return n >= m && _wcsicmp(s + n - m, suffix) == 0;
+}
+
 FolderInfo scan_folder(const std::wstring &top) {
     FolderInfo fi;
     ULARGE_INTEGER newest{}, oldest{};
@@ -150,11 +156,10 @@ FolderInfo scan_folder(const std::wstring &top) {
         if (h == INVALID_HANDLE_VALUE) continue;
         do {
             if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-            std::wstring full = dir + L"\\" + fd.cFileName;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 if (fd.dwFileAttributes & REPARSE) continue;
                 fi.dirs++;
-                stack.push_back({full, depth + 1});
+                stack.push_back({dir + L"\\" + fd.cFileName, depth + 1});
             } else {
                 fi.size += ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
                 fi.files++;
@@ -163,19 +168,35 @@ FolderInfo scan_folder(const std::wstring &top) {
                 t.HighPart = fd.ftLastWriteTime.dwHighDateTime;
                 if (!has_new || t.QuadPart > newest.QuadPart) { newest = t; has_new = true; }
                 if (!has_old || t.QuadPart < oldest.QuadPart) { oldest = t; has_old = true; }
-                if (probes.size() < 3) {
-                    probes.push_back({t.QuadPart, full});
-                } else {
+                // 전체 경로는 probe 후보/exe 일 때만 만든다 (파일당 할당 제거)
+                bool need_path = probes.size() < 3;
+                if (!need_path) {
                     size_t min_i = 0;
                     for (size_t i = 1; i < 3; ++i)
                         if (probes[i].first < probes[min_i].first) min_i = i;
-                    if (t.QuadPart > probes[min_i].first) probes[min_i] = {t.QuadPart, full};
+                    need_path = t.QuadPart > probes[min_i].first;
                 }
-                std::wstring name = fd.cFileName;
-                size_t dot = name.find_last_of(L'.');
-                if (dot != std::wstring::npos && dot + 1 < name.size()) fi.exts[utf8_from_w(lower_w(name.substr(dot)))]++;
-                if (depth <= 1 && fi.samples.size() < 40) fi.samples.push_back(utf8_from_w(name));
-                if (depth <= 4 && fi.exes.size() < 30 && ends_with_w(lower_w(name), L".exe")) fi.exes.push_back(full);
+                bool want_exe = depth <= 4 && fi.exes.size() < 30 && ends_with_ci(fd.cFileName, L".exe");
+                if (need_path || want_exe) {
+                    std::wstring full = dir + L"\\" + fd.cFileName;
+                    if (need_path) {
+                        if (probes.size() < 3) {
+                            probes.push_back({t.QuadPart, full});
+                        } else {
+                            size_t min_i = 0;
+                            for (size_t i = 1; i < 3; ++i)
+                                if (probes[i].first < probes[min_i].first) min_i = i;
+                            probes[min_i] = {t.QuadPart, full};
+                        }
+                    }
+                    if (want_exe) fi.exes.push_back(std::move(full));
+                }
+                if (const wchar_t *dot = wcsrchr(fd.cFileName, L'.'); dot && dot[1]) {
+                    std::wstring ext(dot);
+                    CharLowerBuffW(ext.data(), (DWORD)ext.size());
+                    fi.exts[utf8_from_w(ext)]++;
+                }
+                if (depth <= 1 && fi.samples.size() < 40) fi.samples.push_back(utf8_from_w(fd.cFileName));
             }
         } while (FindNextFileW(h, &fd));
         FindClose(h);

@@ -890,15 +890,21 @@ static void WINAPI etw_callback(PEVENT_RECORD rec) {
         const USHORT id = rec->EventHeader.EventDescriptor.Id;
         if (id != 12 && id != 15) return; // Create / Read 만 처리
         InterlockedIncrement64(&g_etw_seen);
-        ULONG buf_size = 0;
+        thread_local std::unordered_map<USHORT, std::vector<BYTE>> tdh_cache;
+        auto cit = tdh_cache.find(id);
+        if (cit == tdh_cache.end()) {
+            ULONG buf_size = 0;
         // 주의: Buffer=NULL 로 크기를 물으면 ERROR_INSUFFICIENT_BUFFER(122) 가 정상 반환이다.
         // ERROR_SUCCESS 만 허용하면 모든 이벤트가 여기서 버려진다.
         ULONG trc = TdhGetEventInformation(rec, 0, nullptr, nullptr, &buf_size);
         if ((trc != ERROR_SUCCESS && trc != ERROR_INSUFFICIENT_BUFFER) || buf_size == 0) return;
-        thread_local std::vector<BYTE> buf; // 이벤트마다 할당하지 않는다 (초당 수천 건)
-        if (buf.size() < buf_size) buf.resize(buf_size);
+            std::vector<BYTE> fresh(buf_size);
+            if (TdhGetEventInformation(rec, 0, nullptr, reinterpret_cast<PTRACE_EVENT_INFO>(fresh.data()), &buf_size) != ERROR_SUCCESS)
+                return;
+            cit = tdh_cache.emplace(id, std::move(fresh)).first;
+        }
+        auto &buf = cit->second; // 이벤트마다 할당하지 않는다 (초당 수천 건)
         auto *info = reinterpret_cast<PTRACE_EVENT_INFO>(buf.data());
-        if (TdhGetEventInformation(rec, 0, nullptr, info, &buf_size) != ERROR_SUCCESS) return;
 
         thread_local std::vector<wchar_t> strbuf;
         if (strbuf.size() < 16384) strbuf.resize(16384);

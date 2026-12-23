@@ -22,6 +22,9 @@ public class AppConfig
     // 하위 폴더 트리 추적(기본 %LOCALAPPDATA%\copilot 아래 모든 폴더) + opt-in 개별 파일 추적
     public bool SubtreeEnabled { get; set; } = true;
     public bool TrackFiles { get; set; }
+    // Home 프로젝트 하위 재생성 디렉터리 / dot 폴더 하위 디렉터리 행 최소 크기(MB). 0 = 크기 무관 전부 추적
+    public long SubdirMinMb { get; set; } = 10;
+    public long DotSubdirMinMb { get; set; } = 1;
     public List<string> Subtrees { get; } = new();
 
     // UI 필터 상태 (창을 닫아도 유지)
@@ -59,6 +62,8 @@ public class AppConfig
                 case "usage_detail": cfg.UsageDetail = val is "1" or "true" or "True"; break;
                 case "subtree_enabled": cfg.SubtreeEnabled = val is "1" or "true" or "True"; break;
                 case "track_files": cfg.TrackFiles = val is "1" or "true" or "True"; break;
+                case "subdir_min_mb": if (long.TryParse(val, out long smin)) cfg.SubdirMinMb = Math.Max(0, smin); break;
+                case "dot_subdir_min_mb": if (long.TryParse(val, out long dmin)) cfg.DotSubdirMinMb = Math.Max(0, dmin); break;
                 case "subtree": cfg.Subtrees.Add(Environment.ExpandEnvironmentVariables(val)); break;
                 case "exclude": cfg.Excludes.Add(Environment.ExpandEnvironmentVariables(val)); break;
                 case "filter_days": cfg.FilterDays = int.TryParse(val, out var fd) ? fd : cfg.FilterDays; break;
@@ -82,6 +87,8 @@ public class AppConfig
         lines.Add($"usage_detail={(UsageDetail ? 1 : 0)}");
         lines.Add($"subtree_enabled={(SubtreeEnabled ? 1 : 0)}");
         lines.Add($"track_files={(TrackFiles ? 1 : 0)}");
+        lines.Add($"subdir_min_mb={SubdirMinMb}");
+        lines.Add($"dot_subdir_min_mb={DotSubdirMinMb}");
         foreach (var s in Subtrees.Distinct(StringComparer.OrdinalIgnoreCase))
             lines.Add($"subtree={s}");
         foreach (var e in Excludes.Distinct(StringComparer.OrdinalIgnoreCase))
@@ -170,6 +177,8 @@ public static class Cli
                 Console.WriteLine($"usage_detail={(cfg.UsageDetail ? 1 : 0)}");
                 Console.WriteLine($"subtree_enabled={(cfg.SubtreeEnabled ? 1 : 0)}");
                 Console.WriteLine($"track_files={(cfg.TrackFiles ? 1 : 0)}");
+                Console.WriteLine($"subdir_min_mb={cfg.SubdirMinMb}");
+                Console.WriteLine($"dot_subdir_min_mb={cfg.DotSubdirMinMb}");
                 foreach (var s in cfg.Subtrees) Console.WriteLine($"subtree={s}");
                 foreach (var e in cfg.Excludes) Console.WriteLine($"exclude={e}");
                 Console.WriteLine($"ui_autostart={AppConfig.GetUiAutostartCommand() ?? "(off)"}");

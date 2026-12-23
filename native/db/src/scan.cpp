@@ -36,7 +36,6 @@ const std::map<std::wstring, std::pair<std::wstring, std::string>> REGENERABLE =
     {L"node_modules", {L"Node.js", "의존성 패키지 — npm/pnpm install로 재생성"}},
     {L".venv", {L"Python", "가상환경 — 재생성 시 패키지 재설치 필요"}},
     {L"venv", {L"Python", "가상환경 — 재생성 시 패키지 재설치 필요"}},
-    {L"__pycache__", {L"Python", "바이트코드 캐시"}},
     {L".pytest_cache", {L"Python", "pytest 캐시"}},
     {L".mypy_cache", {L"Python", "mypy 캐시"}},
     {L".tox", {L"Python", "tox 테스트 환경"}},
@@ -185,7 +184,8 @@ static FolderInfo scan_folder_ex(const std::wstring &top, const StopPredicate &s
                     for (auto &s : ci.samples) { if (fi.samples.size() >= 40) break; fi.samples.push_back(s); }
                     for (auto &x : ci.exes) { if (fi.exes.size() >= 30) break; fi.exes.push_back(x); }
                     for (auto &p : ci.probe_files) { if (fi.probe_files.size() >= 32) break; fi.probe_files.push_back(p); }
-                    if (stopped) {
+                    // 재생성 디렉터리 안쪽에 중첩된 다른 재생성 디렉터리는 행으로 만들지 않는다 (가장 바깥쪽만)
+                    if (stopped && guard == 0) {
                         for (auto &row : nested) stopped->push_back(std::move(row));
                         stopped->push_back({child, std::move(ci)});
                     }
@@ -516,6 +516,9 @@ struct ScanOptions {
     // 하위 폴더 트리 추적(기본: %LOCALAPPDATA%\copilot 아래 모든 디렉터리)
     bool subtree_enabled = true;
     bool track_files = false; // opt-in: subtree 아래 개별 파일 행/사용 기록 저장
+    // Home 프로젝트 하위 재생성 디렉터리 / dot 폴더 하위 디렉터리 행을 만들 최소 크기(MB). 0 = 크기 무관 전부 추적
+    long long subdir_min_mb = 10;
+    long long dot_subdir_min_mb = 1;
     std::vector<std::wstring> subtrees;
     std::wstring mappings = L"known_mappings.json";
     std::wstring local_mappings = L"known_mappings_local.json";
@@ -562,6 +565,8 @@ bool read_ini(const std::wstring &path, ScanOptions &opt) {
         else if (key == L"local_mappings") opt.local_mappings = expand_env(val);
         else if (key == L"subtree_enabled") opt.subtree_enabled = (val == L"1" || lower_w(val) == L"true");
         else if (key == L"track_files") opt.track_files = (val == L"1" || lower_w(val) == L"true");
+        else if (key == L"subdir_min_mb") opt.subdir_min_mb = (std::max)(0LL, std::wcstoll(val.c_str(), nullptr, 10));
+        else if (key == L"dot_subdir_min_mb") opt.dot_subdir_min_mb = (std::max)(0LL, std::wcstoll(val.c_str(), nullptr, 10));
         else if (key == L"subtree") opt.subtrees.push_back(expand_env(val));
     }
     return true;
@@ -952,6 +957,8 @@ int cmd_scan(int argc, wchar_t **argv) {
         else if (a == L"--track-files") opt.track_files = true;
         else if (a == L"--no-track-files") opt.track_files = false;
         else if (a == L"--subtree") opt.subtrees.push_back(next());
+        else if (a == L"--subdir-min-mb") opt.subdir_min_mb = (std::max)(0LL, std::wcstoll(next().c_str(), nullptr, 10));
+        else if (a == L"--dot-subdir-min-mb") opt.dot_subdir_min_mb = (std::max)(0LL, std::wcstoll(next().c_str(), nullptr, 10));
         else if (a == L"--mappings") opt.mappings = next();
         else if (a == L"--local-mappings") opt.local_mappings = next();
         else if (a == L"--config") ++i;
@@ -1291,7 +1298,7 @@ int cmd_scan(int argc, wchar_t **argv) {
                     if (rit == REGENERABLE.end()) continue;
                     auto &rule = rit->second;
                     if (opt.no_probe) si.probe_files.clear();
-                    if (si.size < 10 * 1024 * 1024) continue;
+                    if (opt.subdir_min_mb > 0 && si.size < opt.subdir_min_mb * 1024 * 1024) continue;
                     std::wstring spath = sub;
                     seen_paths.insert(lower_w(spath));
                     logf("  [subdir] %ls: %.1f MB", spath.substr(spath.find_last_of(L'\\') + 1).c_str(), si.size / 1e6);
@@ -1324,7 +1331,7 @@ int cmd_scan(int argc, wchar_t **argv) {
             if (root.root_type == "home" && tname.rfind(L".", 0) == 0 && !DOT_SKIP_ROOTS.count(lower_w(tname)) && !is_rep) {
                 for (auto &[sub, si] : dot_rows) {
                     if (opt.no_probe) si.probe_files.clear();
-                    if (si.size < 1024 * 1024) continue;
+                    if (opt.dot_subdir_min_mb > 0 && si.size < opt.dot_subdir_min_mb * 1024 * 1024) continue;
                     std::wstring spath = sub;
                     std::wstring sname = sub.substr(sub.find_last_of(L'\\') + 1);
                     seen_paths.insert(lower_w(spath));

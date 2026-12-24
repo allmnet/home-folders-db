@@ -63,3 +63,14 @@ New-Service -Name $Name -BinaryPathName $binPath -DisplayName "Home folder usage
 sc.exe failure $Name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 Start-Service $Name
 Get-Service $Name
+
+# 트레이 UI 자동 시작 등록 + 지금 트레이로 실행 (서비스를 켜면 시스템 트레이에도 보이게)
+$uiExe = Join-Path $PSScriptRoot '..\ui\bin\Release\net8.0-windows\home-cleanup-ui.exe'
+if (Test-Path $uiExe) {
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    New-Item -Path $runKey -Force | Out-Null
+    Set-ItemProperty -Path $runKey -Name 'HomeCleanupUi' -Value "`"$uiExe`" --tray"
+    Start-Process $uiExe -ArgumentList '--tray'
+} else {
+    Write-Warning "home-cleanup-ui.exe 를 찾을 수 없어 트레이 자동 시작을 건너뜁니다: $uiExe"
+}

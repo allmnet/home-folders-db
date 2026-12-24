@@ -21,3 +21,9 @@ if (Test-Path $installedExe) { Remove-Item $installedExe -Force }
 if ((Test-Path $installDir) -and -not (Get-ChildItem $installDir -Force)) {
     Remove-Item $installDir -Force
 }
+
+# 트레이 UI 자동 시작 등록도 함께 해제한다 (서비스와 한 쌍으로 동작)
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if (Get-ItemProperty -Path $runKey -Name 'HomeCleanupUi' -ErrorAction SilentlyContinue) {
+    Remove-ItemProperty -Path $runKey -Name 'HomeCleanupUi'
+}

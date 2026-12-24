@@ -351,6 +351,8 @@ public partial class MainWindow : Window
         try
         {
             ServiceControl.StartStop(start);
+            // 서비스를 시작하면 트레이 자동 시작도 함께 등록해 로그온 시 트레이가 보이게 한다
+            if (start && !AppEnvironment.IsPackaged) AppConfig.SetUiAutostart(true);
             TbSettingsStatus.Text = start ? L("SvcStartRequested") : L("SvcStopRequested");
             // 승격된 PowerShell이 실제로 적용할 때까지 상태 변화를 기다렸다가 표시를 갱신한다
             // (UAC 승인에 시간이 걸릴 수 있어 최대 60초 대기)
@@ -1017,13 +1019,15 @@ public partial class MainWindow : Window
         {
             using var conn = OpenDb();
             conn.Open();
-            string prefix = it.Path.TrimEnd('\\') + "\\%";
+            // 파일은 가장 가까운 추적 폴더에 귀속되므로, 폴더 서브트리의 id 집합으로 조회한다 (path LIKE 전체 스캔 제거)
+            string rootPath = it.Path.TrimEnd('\\');
+            string subtreeIds = "SELECT id FROM folders WHERE lower(path)=lower($root) " +
+                                "OR (length(path) > length($root) AND lower(substr(path,1,length($root)+1)) = lower($root) || '\\')";
             using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = "SELECT count(*), COALESCE(sum(size_bytes),0) FROM files" +
-                                  " WHERE is_present=1 AND (folder_id=$id OR path LIKE $prefix)";
-                cmd.Parameters.AddWithValue("$id", it.Id);
-                cmd.Parameters.AddWithValue("$prefix", prefix);
+                                  $" WHERE is_present=1 AND folder_id IN ({subtreeIds})";
+                cmd.Parameters.AddWithValue("$root", rootPath);
                 using var r = cmd.ExecuteReader();
                 if (!r.Read()) return "";
                 long count = r.GetInt64(0);
@@ -1032,17 +1036,14 @@ public partial class MainWindow : Window
                 string used = "";
                 using (var cmd2 = conn.CreateCommand())
                 {
-                    cmd2.CommandText = """
-                        SELECT p.name, fi.name, u.hits, COALESCE(u.last_seen_at, u.first_seen_at)
-                        FROM program_file_usage u
-                        JOIN files fi ON fi.id = u.file_id
-                        JOIN programs p ON p.id = u.program_id
-                        WHERE fi.is_present = 1 AND (fi.folder_id = $id OR fi.path LIKE $prefix)
-                        ORDER BY COALESCE(u.last_seen_at, u.first_seen_at) DESC, u.hits DESC
-                        LIMIT 3
-                        """;
-                    cmd2.Parameters.AddWithValue("$id", it.Id);
-                    cmd2.Parameters.AddWithValue("$prefix", prefix);
+                    cmd2.CommandText =
+                        "SELECT p.name, fi.name, u.hits, COALESCE(u.last_seen_at, u.first_seen_at) " +
+                        "FROM program_file_usage u " +
+                        "JOIN files fi ON fi.id = u.file_id " +
+                        "JOIN programs p ON p.id = u.program_id " +
+                        $"WHERE fi.is_present = 1 AND fi.folder_id IN ({subtreeIds}) " +
+                        "ORDER BY COALESCE(u.last_seen_at, u.first_seen_at) DESC, u.hits DESC LIMIT 3";
+                    cmd2.Parameters.AddWithValue("$root", rootPath);
                     using var r2 = cmd2.ExecuteReader();
                     var parts = new List<string>();
                     while (r2.Read())

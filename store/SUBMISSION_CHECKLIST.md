@@ -2,21 +2,21 @@
 
 ## 1. 계정·이름
 - [ ] Microsoft 계정 + Partner Center 개발자 계정(개인/회사) 등록
-- [ ] Partner Center > 앱 및 게임 > 새 제품 > **MSIX 또는 PWA** 로 Home Cleanup 이름 예약
-- [ ] 예약 후 받은 값 기록
-  - 패키지/ID 이름 (`Identity Name`, 예: `1234ABCD.HomeCleanup`)
-  - Publisher (`CN=...`)
-  - PublisherDisplayName
+- [x] Partner Center > 앱 및 게임 > 새 제품 > **MSIX 또는 PWA** 로 Home Cleanup 이름 예약
+- [x] 예약 후 받은 값 기록 (빌드 시 이 값을 그대로 사용한다)
+  - Identity Name: `Dokebi.HomeCleanup`
+  - Publisher: `CN=61B6BD38-39FF-4549-BB14-22F4CCD90E40`
+  - PublisherDisplayName: `Dokebi`
 - [ ] 다른 스토어(winget 등)용은 별도 배포본 사용 결정
 
 ## 2. 패키지 준비
 - [ ] 버전 올리기: `store/build_msix.ps1 -Version 1.0.0.0` (매 제출마다 증가)
-- [ ] Partner Center 값을 넘겨 빌드:
+- [x] Partner Center 값을 넘겨 빌드:
   ```powershell
   pwsh store/build_msix.ps1 -Version 1.0.0.0 `
-    -IdentityName "1234ABCD.HomeCleanup" `
-    -Publisher "CN=..." `
-    -PublisherDisplayName "allmnet"
+    -IdentityName "Dokebi.HomeCleanup" `
+    -Publisher "CN=61B6BD38-39FF-4549-BB14-22F4CCD90E40" `
+    -PublisherDisplayName "Dokebi"
   ```
 - [ ] `home-cleanup-ui.exe` 및 `Assets\*.png` 가 패키지에 포함됐는지 확인
 - [x] `home-db.exe` 가 패키지에 포함되도록 `store/build_msix.ps1` 이 복사하고,

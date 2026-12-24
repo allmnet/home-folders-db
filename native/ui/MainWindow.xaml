@@ -85,9 +85,15 @@
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <TextBlock Text="{local:Loc Language}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                    <ComboBox x:Name="CbLanguage" Width="130" SelectionChanged="CbLanguage_SelectionChanged">
-                        <ComboBoxItem Content="{local:Loc LanguageEnglish}"/>
-                        <ComboBoxItem Content="{local:Loc LanguageKorean}"/>
+                    <ComboBox x:Name="CbLanguage" Width="150" SelectionChanged="CbLanguage_SelectionChanged">
+                        <ComboBoxItem Tag="en" Content="English"/>
+                        <ComboBoxItem Tag="ko" Content="한국어"/>
+                        <ComboBoxItem Tag="ja" Content="日本語"/>
+                        <ComboBoxItem Tag="zh" Content="简体中文"/>
+                        <ComboBoxItem Tag="zht" Content="繁體中文"/>
+                        <ComboBoxItem Tag="es" Content="Español"/>
+                        <ComboBoxItem Tag="de" Content="Deutsch"/>
+                        <ComboBoxItem Tag="fr" Content="Français"/>
                     </ComboBox>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">

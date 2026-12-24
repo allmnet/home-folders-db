@@ -207,7 +207,7 @@ public partial class MainWindow : Window
     private void CbLanguage_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_ready || _settingLanguage || CbLanguage == null) return;
-        string lang = CbLanguage.SelectedIndex == 1 ? "ko" : "en";
+        string lang = (CbLanguage.SelectedItem as ComboBoxItem)?.Tag as string ?? "en";
         if (lang == LanguageManager.Instance.Current) return;
         LanguageManager.Instance.SetLanguage(lang);
         var cfg = AppConfig.Load();
@@ -476,7 +476,14 @@ public partial class MainWindow : Window
         CbSubtree.IsChecked = cfg.SubtreeEnabled;
         CbTrackFiles.IsChecked = cfg.TrackFiles;
         _settingLanguage = true;
-        CbLanguage.SelectedIndex = cfg.UiLanguage == "ko" ? 1 : 0;
+        for (int i = 0; i < CbLanguage.Items.Count; i++)
+        {
+            if ((CbLanguage.Items[i] as ComboBoxItem)?.Tag as string == cfg.UiLanguage)
+            {
+                CbLanguage.SelectedIndex = i;
+                break;
+            }
+        }
         _settingLanguage = false;
         CbService.IsChecked = _svcInitial = ServiceControl.Exists();
         RefreshServiceUi();
@@ -523,8 +530,8 @@ public partial class MainWindow : Window
             cfg.UsageDetail = CbUsageDetail.IsChecked == true;
             cfg.SubtreeEnabled = CbSubtree.IsChecked == true;
             cfg.TrackFiles = CbTrackFiles.IsChecked == true;
-            if (CbLanguage.SelectedIndex == 1) cfg.UiLanguage = "ko";
-            else if (CbLanguage.SelectedIndex == 0) cfg.UiLanguage = "en";
+            if ((CbLanguage.SelectedItem as ComboBoxItem)?.Tag is string langTag)
+                cfg.UiLanguage = LanguageManager.Normalize(langTag);
             cfg.Excludes.Clear();
             foreach (var item in LbExcludes.Items) cfg.Excludes.Add(item?.ToString() ?? "");
             cfg.Save();

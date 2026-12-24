@@ -66,7 +66,7 @@ public class AppConfig
                 case "track_files": cfg.TrackFiles = val is "1" or "true" or "True"; break;
                 case "subdir_min_mb": if (long.TryParse(val, out long smin)) cfg.SubdirMinMb = Math.Max(0, smin); break;
                 case "dot_subdir_min_mb": if (long.TryParse(val, out long dmin)) cfg.DotSubdirMinMb = Math.Max(0, dmin); break;
-                case "ui_language": cfg.UiLanguage = val.StartsWith("ko", StringComparison.OrdinalIgnoreCase) ? "ko" : "en"; break;
+                case "ui_language": cfg.UiLanguage = LanguageManager.Normalize(val); break;
                 case "subtree": cfg.Subtrees.Add(Environment.ExpandEnvironmentVariables(val)); break;
                 case "exclude": cfg.Excludes.Add(Environment.ExpandEnvironmentVariables(val)); break;
                 case "filter_days": cfg.FilterDays = int.TryParse(val, out var fd) ? fd : cfg.FilterDays; break;
@@ -241,7 +241,7 @@ public static class Cli
                 Console.WriteLine($"track_files={(cfg.TrackFiles ? 1 : 0)}");
                 break;
             case "--set-ui-language":
-                cfg.UiLanguage = args[1].StartsWith("ko", StringComparison.OrdinalIgnoreCase) ? "ko" : "en";
+                cfg.UiLanguage = LanguageManager.Normalize(args[1]);
                 cfg.Save();
                 Console.WriteLine($"ui_language={cfg.UiLanguage}");
                 break;

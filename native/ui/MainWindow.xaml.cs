@@ -193,7 +193,7 @@ public partial class MainWindow : Window
         CbExcludeInUse.IsChecked = cfg.FilterExcludeInUse;
         TbSearch.Text = cfg.FilterSearch;
         _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); ApplyFilters(); };
-        _scanRequestTimer.Tick += (_, _) => { UpdateScanRequestBadge(); RefreshDataIfIdle(); };
+        _scanRequestTimer.Tick += (_, _) => UpdateScanRequestBadge();
         _scanRequestTimer.Start();
         Grid.ItemsSource = _view;
         _ready = true;
@@ -1038,11 +1038,10 @@ public partial class MainWindow : Window
     // 스캔 버튼 상태 (재스캔 요청 건수는 사용자에게 노출하지 않는다)
     private void UpdateScanRequestBadge() { }
 
-    // 수집기가 계속 기록하므로 목록을 주기적으로 다시 불러온다 (선택 폴더는 복원)
-    private void RefreshDataIfIdle()
+    // 수동 새로고침: 목록을 다시 불러오고 선택 폴더는 복원한다
+    private void Refresh_Click(object sender, RoutedEventArgs e)
     {
-        if (!_ready || _scanning || _deleting) return;
-        if (SettingsPanel.Visibility == Visibility.Visible) return;
+        if (_scanning || _deleting) return;
         string? selPath = (Grid.SelectedItem as FolderItem)?.Path;
         LoadData();
         if (selPath == null) return;

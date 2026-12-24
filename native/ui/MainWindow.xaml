@@ -30,6 +30,7 @@
         <!-- DB 경로는 자동으로 찾으므로 화면에 노출하지 않는다 -->
         <DockPanel Grid.Row="0" Margin="0,0,0,2">
             <Button x:Name="BtnResetRequests" DockPanel.Dock="Right" Content="{local:Loc ResetRequests}" Width="112" Click="ResetRequests_Click"/>
+            <Button DockPanel.Dock="Right" Content="{local:Loc Refresh}" Width="84" Margin="0,0,6,0" Click="Refresh_Click"/>
             <Button DockPanel.Dock="Right" Content="{local:Loc StaleFiles}" Width="96" Margin="0,0,6,0" Click="OpenStaleFiles_Click"/>
             <Button x:Name="BtnExpandToggle" DockPanel.Dock="Right" Content="{local:Loc ExpandAll}" Width="96" Margin="0,0,6,0" Click="ExpandToggle_Click"/>
             <TextBlock DockPanel.Dock="Left" Text="{local:Loc HintTree}" VerticalAlignment="Center" Foreground="#777" FontSize="12"/>

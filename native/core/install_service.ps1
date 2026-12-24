@@ -65,8 +65,14 @@ Start-Service $Name
 Get-Service $Name
 
 # 트레이 UI 자동 시작 등록 + 지금 트레이로 실행 (서비스를 켜면 시스템 트레이에도 보이게)
-$uiExe = Join-Path $PSScriptRoot '..\ui\bin\Release\net8.0-windows\home-cleanup-ui.exe'
-if (Test-Path $uiExe) {
+$uiExe = $null
+foreach ($cand in @(
+    (Join-Path $PSScriptRoot 'home-cleanup-ui.exe'),
+    (Join-Path $PSScriptRoot '..\ui\bin\Release\net8.0-windows\home-cleanup-ui.exe')
+)) {
+    if (Test-Path $cand) { $uiExe = $cand; break }
+}
+if ($uiExe -and (Test-Path $uiExe)) {
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     New-Item -Path $runKey -Force | Out-Null
     Set-ItemProperty -Path $runKey -Name 'HomeCleanupUi' -Value "`"$uiExe`" --tray"

@@ -275,6 +275,12 @@ GitHub Actions(`.github/workflows/ci.yml`)가 C++ DB 도구·코어, C# UI 빌�
 MSIX 패키지는 전통적인 Windows 서비스를 설치할 수 없으므로, 스토어 빌드는 UI 중심으로
 제공하고 백그라운드 사용 추적이 필요한 사용자는 데스크톱 설치본을 쓰는 것을 전제로 한다.
 
+서비스를 포함해 전체 기능을 스토어에 내려면 **EXE/MSI 설치 프로그램 경로**를 쓴다.
+`installer/build_release.ps1`가 UI publish + 네이티브 도구 + Inno Setup 설치본(Setup.exe)을
+만들며, 설치 시 DB 초기화·서비스 등록·트레이 자동 시작을 자동으로 처리한다.
+단, EXE/MSI 제출은 스토어가 재서명하지 않으므로 신뢰 CA 인증서로 설치본과 내부 PE를
+서명하고, 버전이 고정된 HTTPS 다운로드 URL로 제출해야 한다(`store/SUBMISSION_CHECKLIST.md` 참고).
+
 ## Privacy / safety
 
 - 스캔은 정션(reparse point)을 따라가지 않고, 자격증명 파일(`.ssh`, `.azure` 등)의
@@ -295,6 +301,7 @@ home-folders-db/
 │  ├─ core/                    home-usage: 상주 수집기 + 서비스 스크립트 (C++)
 │  └─ ui/                      home-cleanup-ui: WPF UI (C#)
 ├─ store/                      MSIX 매니페스트·빌드 스크립트·등록/개인정보 문서
+├─ installer/                  Inno Setup 설치 프로그램 (Setup.exe 빌드)
 ├─ tests/test_native_subtree.ps1  C++ DB 통합 테스트
 └─ data/home_folders.db        실제 DB (gitignore, 스캔이 생성)
 ```

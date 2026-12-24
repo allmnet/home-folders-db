@@ -144,41 +144,72 @@ public partial class StaleFilesWindow : Window
             using var cmd = conn.CreateCommand();
             // native/db query.cpp 의 stale_files 와 같은 기준
             cmd.CommandText = """
-                SELECT fi.id, fi.path, fi.name, fi.size_bytes, fi.mtime,
-                       (SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id) AS last_used_at,
-                       (SELECT sum(u.hits) FROM program_file_usage u WHERE u.file_id=fi.id) AS hits,
-                       (SELECT group_concat(p.name, ', ') FROM program_file_usage u JOIN programs p ON p.id=u.program_id WHERE u.file_id=fi.id) AS used_by,
-                       COALESCE((SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id), fi.mtime) AS last_activity_at
+                SELECT fi.id, fi.path, fi.name, fi.size_bytes, fi.mtime, u.last_used_at, u.hits,
+                       COALESCE(u.last_used_at, fi.mtime) AS last_activity_at
                 FROM files fi
+                LEFT JOIN (SELECT file_id, max(COALESCE(last_seen_at, first_seen_at)) AS last_used_at, sum(hits) AS hits
+                           FROM program_file_usage GROUP BY file_id) u ON u.file_id = fi.id
                 WHERE fi.is_present=1
-                  AND julianday(COALESCE((SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id), fi.mtime)) < julianday('now', $days)
+                  AND julianday(COALESCE(u.last_used_at, fi.mtime)) < julianday('now', $days)
                   AND fi.size_bytes >= $min
-                ORDER BY julianday(last_activity_at) ASC, fi.size_bytes DESC
+                ORDER BY julianday(COALESCE(u.last_used_at, fi.mtime)) ASC, fi.size_bytes DESC
                 LIMIT 5000
                 """;
             cmd.Parameters.AddWithValue("$days", $"-{days} days");
             cmd.Parameters.AddWithValue("$min", minBytes);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+            var raws = new List<(long Id, string Path, string Name, long Size, string? Mtime, string? LastUsed, long? Hits, string? Act)>();
+            using (var r = cmd.ExecuteReader())
             {
-                string mtimeText = FmtAge(r.IsDBNull(4) ? null : r.GetString(4));
+                while (r.Read())
+                {
+                    raws.Add((r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetInt64(3),
+                              r.IsDBNull(4) ? null : r.GetString(4),
+                              r.IsDBNull(5) ? null : r.GetString(5),
+                              r.IsDBNull(6) ? null : (long?)r.GetInt64(6),
+                              r.IsDBNull(7) ? null : r.GetString(7)));
+                }
+            }
+            // 사용 프로그램 목록은 표시 대상 행에 대해서만 조회한다 (전체 행 대상 상관 서브쿼리 제거)
+            var usedByMap = new Dictionary<long, string>();
+            for (int baseIdx = 0; baseIdx < raws.Count; baseIdx += 400)
+            {
+                int chunk = Math.Min(raws.Count, baseIdx + 400);
+                using var cmd2 = conn.CreateCommand();
+                var names = new List<string>();
+                var placeholders = new List<string>();
+                for (int i = baseIdx; i < chunk; i++)
+                {
+                    string pn = "$id" + i;
+                    placeholders.Add(pn);
+                    names.Add(pn);
+                }
+                cmd2.CommandText = "SELECT u.file_id, group_concat(p.name, ', ') FROM program_file_usage u " +
+                                   "JOIN programs p ON p.id=u.program_id WHERE u.file_id IN (" + string.Join(",", placeholders) + ") GROUP BY u.file_id";
+                for (int i = baseIdx; i < chunk; i++)
+                    cmd2.Parameters.AddWithValue("$id" + i, raws[i].Id);
+                using var r2 = cmd2.ExecuteReader();
+                while (r2.Read()) usedByMap[r2.GetInt64(0)] = r2.GetString(1);
+            }
+            foreach (var raw in raws)
+            {
+                string mtimeText = FmtAge(raw.Mtime);
                 // 사용 기록이 없으면 수정 시각을 활동으로 가장하지 않고 구분해서 표시한다
-                string activityText = r.IsDBNull(5)
+                string activityText = raw.LastUsed == null
                     ? LanguageManager.Get("NoObservation")
-                    : FmtAge(r.GetString(5));
+                    : FmtAge(raw.LastUsed);
                 items.Add(new StaleFileItem
                 {
-                    FileId = r.GetInt64(0),
-                    Path = r.GetString(1),
-                    Name = r.GetString(2),
-                    SizeBytes = r.GetInt64(3),
+                    FileId = raw.Id,
+                    Path = raw.Path,
+                    Name = raw.Name,
+                    SizeBytes = raw.Size,
                     Mtime = mtimeText,
                     LastActivity = activityText,
-                    UsedBy = r.IsDBNull(7) ? "" : r.GetString(7),
-                    Hits = r.IsDBNull(6) ? "" : r.GetInt64(6).ToString(),
-                    MtimeRaw = r.IsDBNull(4) ? null : r.GetString(4),
-                    LastActivityRaw = r.IsDBNull(8) ? null : r.GetString(8),
-                    HasObservation = !r.IsDBNull(5),
+                    UsedBy = usedByMap.TryGetValue(raw.Id, out var ub) ? ub : "",
+                    Hits = raw.Hits?.ToString() ?? "",
+                    MtimeRaw = raw.Mtime,
+                    LastActivityRaw = raw.Act,
+                    HasObservation = raw.LastUsed != null,
                 });
             }
             Grid.ItemsSource = items;
@@ -187,8 +218,10 @@ public partial class StaleFilesWindow : Window
             {
                 cmdCount.CommandText = """
                     SELECT count(*) FROM files fi
+                    LEFT JOIN (SELECT file_id, max(COALESCE(last_seen_at, first_seen_at)) AS last_used_at
+                               FROM program_file_usage GROUP BY file_id) u ON u.file_id = fi.id
                     WHERE fi.is_present=1
-                      AND julianday(COALESCE((SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id), fi.mtime)) < julianday('now', $days)
+                      AND julianday(COALESCE(u.last_used_at, fi.mtime)) < julianday('now', $days)
                       AND fi.size_bytes >= $min
                     """;
                 cmdCount.Parameters.AddWithValue("$days", $"-{days} days");

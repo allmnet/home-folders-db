@@ -53,3 +53,16 @@
 - MSIX 패키지는 전통적인 Windows 서비스를 설치할 수 없다(별도 관리자 작업 필요).
   따라서 스토어 버전은 UI 중심으로 제공하고, 백그라운드 사용 추적이 필요한 사용자는
   데스크톱 설치본을 사용하도록 안내하는 것이 현실적이다.
+
+## EXE/MSI 설치 프로그램 경로 (서비스 포함 전체 기능 제출용)
+- [x] Inno Setup 스크립트 `installer/HomeCleanup.iss` 와 빌드 스크립트
+  `installer/build_release.ps1` 준비됨. 둘 다 `pwsh installer/build_release.ps1` 하나로
+  Setup.exe + <홈 전체 스캔 후 DB 초기화> + 서비스 등록 + 트레이 자동 시작까지 일괄 처리한다.
+- [ ] **코드 서명 (필수)**: EXE/MSI 제출은 스토어가 재서명하지 않는다. 설치본과 내부 PE 파일은
+  Microsoft Trusted Root Program CA 체인의 인증서로 서명해야 한다(self-signed 불가).
+  `build_release.ps1 -SignCert cert.pfx -SignPassword pass` 로 내부 exe 3종 + Setup.exe 서명 가능.
+- [ ] **HTTPS 버전 URL 호스팅**: 제출 시 버전이 고정된 HTTPS 직접 링크를 Partner Center 에 넣는다.
+  제출 후 파일이 바뀌면 안 되며, 업데이트마다 새 URL 로 새 제출을 만든다.
+- [ ] 무음 설치 확인: `/VERYSILENT` 로 설치 시 UI가 뜨지 않고(서비스·DB 준비는 백그라운드),
+  UAC만 허용되는지 테스트한다.
+- [ ] 자체 호스팅이 준비되면 GitHub Releases 등에 Setup.exe를 고정 URL로 게시한다.

@@ -666,16 +666,18 @@ Json q_files(Sqlite &db, long long folder_id, const std::string &path, int limit
 Json q_stale_files(Sqlite &db, int days, double min_mb, int limit, bool save_snapshot = false) {
     if (days <= 0) days = 90;
     try {
+        // 1단계: 사용 집계를 한 번에 조인해 후보를 고른다 (행별 상관 서브쿼리 제거)
         std::string sql =
             "SELECT * FROM ("
             " SELECT fi.id AS file_id, fi.path, fi.name, fi.size_bytes, fi.mtime, fi.is_present,"
             " fi.first_seen_at, fi.last_seen_at AS scan_last_seen,"
-            " (SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id) AS last_used_at,"
-            " (SELECT sum(u.hits) FROM program_file_usage u WHERE u.file_id=fi.id) AS hits,"
-            " (SELECT group_concat(p.name, ', ') FROM program_file_usage u JOIN programs p ON p.id=u.program_id WHERE u.file_id=fi.id) AS used_by,"
-            " COALESCE((SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id), fi.mtime) AS last_activity_at,"
-            " CASE WHEN (SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id) IS NOT NULL THEN 1 ELSE 0 END AS has_observation"
-            " FROM files fi WHERE fi.is_present=1"
+            " u.last_used_at AS last_used_at, u.hits AS hits,"
+            " COALESCE(u.last_used_at, fi.mtime) AS last_activity_at,"
+            " CASE WHEN u.last_used_at IS NOT NULL THEN 1 ELSE 0 END AS has_observation"
+            " FROM files fi"
+            " LEFT JOIN (SELECT file_id, max(COALESCE(last_seen_at, first_seen_at)) AS last_used_at, sum(hits) AS hits"
+            "            FROM program_file_usage GROUP BY file_id) u ON u.file_id = fi.id"
+            " WHERE fi.is_present=1"
             ") WHERE julianday(last_activity_at) < julianday('now', ?)";
         if (min_mb > 0) sql += " AND size_bytes >= ?";
         sql += " ORDER BY julianday(last_activity_at) ASC, size_bytes DESC LIMIT " +
@@ -685,6 +687,25 @@ Json q_stale_files(Sqlite &db, int days, double min_mb, int limit, bool save_sna
         if (min_mb > 0) st.i64(2, (long long)(min_mb * 1024 * 1024));
         std::vector<Json> out;
         while (st.step()) out.push_back(row_json(db, st));
+        // 2단계: 표시 대상 행에 대해서만 사용 프로그램 목록을 붙인다
+        if (!out.empty()) {
+            std::map<long long, std::string> used_by;
+            for (size_t base = 0; base < out.size(); base += 400) {
+                size_t chunk = (std::min)(out.size(), base + 400);
+                std::string in_sql = "SELECT u.file_id, group_concat(p.name, ', ')"
+                                     " FROM program_file_usage u JOIN programs p ON p.id=u.program_id"
+                                     " WHERE u.file_id IN (";
+                for (size_t i = base; i < chunk; ++i) { if (i > base) in_sql += ","; in_sql += "?"; }
+                in_sql += ") GROUP BY u.file_id";
+                Stmt q2(db, in_sql);
+                for (size_t i = base; i < chunk; ++i) q2.i64((int)(i - base + 1), out[i].get_int("file_id"));
+                while (q2.step()) used_by[q2.col_i64(0)] = q2.col_text(1);
+            }
+            for (auto &r : out) {
+                auto it = used_by.find(r.get_int("file_id"));
+                r.set("used_by", it == used_by.end() ? Json() : Json(it->second));
+            }
+        }
         if (!save_snapshot) return Json(out);
         long long total_bytes = 0;
         for (auto &r : out) total_bytes += r.get_int("size_bytes");

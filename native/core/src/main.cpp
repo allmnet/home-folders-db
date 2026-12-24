@@ -871,7 +871,7 @@ static std::deque<unsigned long long> g_fo_order;
 static void fo_store(unsigned long long key, const std::wstring &path) {
     if (g_fo_names.find(key) == g_fo_names.end()) g_fo_order.push_back(key);
     g_fo_names[key] = path;
-    constexpr size_t kMax = 65536;
+    constexpr size_t kMax = 262144;
     while (g_fo_order.size() > kMax) {
         unsigned long long old = g_fo_order.front();
         g_fo_order.pop_front();

@@ -861,23 +861,70 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
 // 폴더 귀속은 DB 에 있는 가장 깊은 추적 폴더를 쓴다. 민감 dot 루트(.ssh 등) 아래는 내려가지 않는다.
 // 오래된 파일 목록은 이 인벤토리 위에서 쿼리 시점에 계산한다 (별도 스냅샷 불필요).
 void scan_all_files(Sqlite &db, const ScanOptions &opt, const std::string &ts, long long run_id) {
-    std::map<std::wstring, long long> folder_by_path;
+    std::unordered_map<std::wstring, long long> folder_by_path;
     {
         Stmt q(db, "SELECT id, path FROM folders WHERE is_present=1");
         while (q.step()) folder_by_path[lower_w(w_from_utf8(q.col_text(1)))] = q.col_i64(0);
     }
     if (folder_by_path.empty()) return;
 
-    wchar_t dbfull[MAX_PATH * 2];
-    std::wstring db_low;
-    if (GetFullPathNameW(opt.db_path.c_str(), MAX_PATH * 2, dbfull, nullptr))
-        db_low = lower_w(dbfull);
+    // DB 파일 자체는 인벤토리에서 제외한다
+    std::wstring db_dir_low, db_name_low;
+    {
+        wchar_t dbfull[MAX_PATH * 2];
+        if (GetFullPathNameW(opt.db_path.c_str(), MAX_PATH * 2, dbfull, nullptr)) {
+            std::wstring full(dbfull);
+            size_t slash = full.find_last_of(L'\\');
+            if (slash != std::wstring::npos) {
+                db_dir_low = lower_w(full.substr(0, slash));
+                db_name_low = lower_w(full.substr(slash + 1));
+            }
+        }
+    }
+
+    // FILETIME -> 로컬 ISO 변환을 캐시한 오프셋으로 직접 계산한다 (파일당 API 호출 제거).
+    // DST 경계 날짜는 최대 1시간 오차가 생길 수 있다 (인벤토리 mtime 표기용).
+    long long tz_off_min = 0;
+    {
+        TIME_ZONE_INFORMATION tzi{};
+        DWORD r = GetTimeZoneInformation(&tzi);
+        int bias = tzi.Bias + (r == TIME_ZONE_ID_DAYLIGHT ? tzi.DaylightBias : tzi.StandardBias);
+        tz_off_min = -bias;
+    }
+    auto ft_to_iso = [&](const FILETIME &ft) -> std::string {
+        ULARGE_INTEGER u{};
+        u.LowPart = ft.dwLowDateTime;
+        u.HighPart = ft.dwHighDateTime;
+        if (u.QuadPart == 0) return {};
+        long long ticks = (long long)(u.QuadPart + (ULONGLONG)(tz_off_min * 60LL * 10000000LL));
+        // civil-from-days (Hinnant), epoch 1601-01-01 기준 일수
+        long long days = ticks / 864000000000LL;
+        long long rem = ticks % 864000000000LL;
+        long long z = days - 134774LL + 719468LL;
+        long long era = (z >= 0 ? z : z - 146096) / 146097;
+        long long doe = z - era * 146097;
+        long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        long long y = yoe + era * 400;
+        long long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        long long mp = (5 * doy + 2) / 153;
+        long long d = doy - (153 * mp + 2) / 5 + 1;
+        long long m = mp < 10 ? mp + 3 : mp - 9;
+        y += (m <= 2);
+        long long hh = rem / 36000000000LL;
+        long long mm = (rem / 600000000LL) % 60;
+        long long ss = (rem / 10000000LL) % 60;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%04lld-%02lld-%02lldT%02lld:%02lld:%02lld%+03lld:%02lld",
+                      y, m, d, hh, mm, ss, tz_off_min / 60, tz_off_min < 0 ? -(tz_off_min % 60) : (tz_off_min % 60));
+        return buf;
+    };
 
     std::vector<std::wstring> roots;
     if (!opt.no_home) roots.push_back(home_dir());
     roots.push_back(env_w(L"LOCALAPPDATA"));
     roots.push_back(env_w(L"APPDATA"));
     roots.push_back(home_dir() + L"\\AppData\\LocalLow");
+    std::wstring home_low = opt.no_home ? L"" : lower_w(home_dir());
 
     bool tx = db.run("BEGIN IMMEDIATE;");
     Stmt ins(db,
@@ -886,46 +933,59 @@ void scan_all_files(Sqlite &db, const ScanOptions &opt, const std::string &ts, l
              " name=excluded.name,size_bytes=excluded.size_bytes,mtime=excluded.mtime,is_present=1,"
              " last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id");
     long long written = 0, skipped = 0;
-    std::wstring home_root = opt.no_home ? L"" : home_dir();
+    struct DirCtx {
+        std::wstring path;
+        std::wstring low;
+        long long fid;
+    };
     for (auto &root : roots) {
         if (root.empty()) continue;
-        std::vector<std::wstring> stack{root};
+        std::wstring root_low = lower_w(root);
+        long long root_fid = 0;
+        {
+            auto it = folder_by_path.find(root_low);
+            if (it != folder_by_path.end()) root_fid = it->second;
+        }
+        std::vector<DirCtx> stack{{root, root_low, root_fid}};
         while (!stack.empty()) {
-            std::wstring dir = stack.back();
+            DirCtx cur = std::move(stack.back());
             stack.pop_back();
             WIN32_FIND_DATAW fd;
-            HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+            HANDLE h = FindFirstFileW((cur.path + L"\\*").c_str(), &fd);
             if (h == INVALID_HANDLE_VALUE) continue;
             do {
                 if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-                std::wstring full = dir + L"\\" + fd.cFileName;
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                     if (fd.dwFileAttributes & REPARSE) continue;
-                    if (DOT_SKIP_ROOTS.count(lower_w(fd.cFileName))) continue;
+                    bool skip = false;
+                    for (auto &s : DOT_SKIP_ROOTS)
+                        if (_wcsicmp(fd.cFileName, s.c_str()) == 0) { skip = true; break; }
+                    if (skip) continue;
                     // Home 루트 워크는 AppData 를 건너뛴다 (별도 루트로 이미 걷는다 - 이중 워크 방지)
-                    if (!home_root.empty() && lower_w(dir) == lower_w(home_root) &&
-                        HOME_SKIP.count(lower_w(fd.cFileName))) continue;
-                    stack.push_back(full);
+                    if (!home_low.empty() && cur.low == home_low) {
+                        for (auto &s : HOME_SKIP)
+                            if (_wcsicmp(fd.cFileName, s.c_str()) == 0) { skip = true; break; }
+                        if (skip) continue;
+                    }
+                    std::wstring child_path = cur.path + L"\\" + fd.cFileName;
+                    std::wstring child_low = lower_w(child_path);
+                    long long child_fid = cur.fid;
+                    auto it = folder_by_path.find(child_low);
+                    if (it != folder_by_path.end()) child_fid = it->second;
+                    stack.push_back({child_path, child_low, child_fid});
                     continue;
                 }
                 if (fd.dwFileAttributes & REPARSE) continue;
-                std::wstring full_low = lower_w(full);
-                if (!db_low.empty() && full_low.rfind(db_low, 0) == 0) { skipped++; continue; }
-                // 가장 가까운 추적 폴더로 귀속
-                long long fid = 0;
-                std::wstring p = dir;
-                while (!p.empty()) {
-                    auto it = folder_by_path.find(lower_w(p));
-                    if (it != folder_by_path.end()) { fid = it->second; break; }
-                    size_t slash = p.find_last_of(L'\\');
-                    if (slash == std::wstring::npos) break;
-                    p.resize(slash);
-                }
-                if (fid <= 0) { skipped++; continue; }
+                if (cur.fid <= 0) { skipped++; continue; }
+                if (cur.low == db_dir_low && lower_w(fd.cFileName) == db_name_low) { skipped++; continue; }
+                std::wstring full = cur.path + L"\\" + fd.cFileName;
+                std::string path_u8 = utf8_from_w(full);
+                size_t slash = path_u8.find_last_of('\\');
+                std::string name_u8 = slash == std::string::npos ? path_u8 : path_u8.substr(slash + 1);
                 long long sz = ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
                 ins.reset();
-                ins.i64(1, fid).text(2, utf8_from_w(full)).text(3, utf8_from_w(fd.cFileName)).i64(4, sz)
-                   .text(5, filetime_to_local_iso(fd.ftLastWriteTime)).text(6, ts).text(7, ts).i64(8, run_id);
+                ins.i64(1, cur.fid).text(2, path_u8).text(3, name_u8).i64(4, sz)
+                   .text(5, ft_to_iso(fd.ftLastWriteTime)).text(6, ts).text(7, ts).i64(8, run_id);
                 if (ins.done()) written++;
             } while (FindNextFileW(h, &fd));
             FindClose(h);

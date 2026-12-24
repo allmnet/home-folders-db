@@ -25,9 +25,9 @@ public class FolderItem : INotifyPropertyChanged
     public long SizeBytes { get; init; }
     public string? BestProgram { get; init; }
     public long? BestConfidence { get; init; }
-    public string? LastUsedAt { get; init; }
-    public string? FirstUsedAt { get; init; }
-    public long? Hits { get; init; }
+    public string? LastUsedAt { get; set; }
+    public string? FirstUsedAt { get; set; }
+    public long? Hits { get; set; }
     public string? NewestMtime { get; init; }
     public string FolderKind { get; init; } = "";
     public string CleanupAction { get; init; } = "";
@@ -35,7 +35,7 @@ public class FolderItem : INotifyPropertyChanged
     public string? InUseBy { get; init; }
     public string? OrphanTier { get; init; }
     public string? OrphanReasons { get; init; }
-    public bool HasDetailUsage { get; init; } // last_seen_at (detail 기록)이 있는가
+    public bool HasDetailUsage { get; set; } // last_seen_at (detail 기록)이 있는가
 
     // 트리 표시용 (LoadData 에서 채운다)
     public List<FolderItem> Children { get; } = new();
@@ -708,6 +708,7 @@ public partial class MainWindow : Window
         reader.Close();
 
         BuildTree();
+        AggregateUsageRollup(conn);
 
         // 전체 합계는 최상위 행만 더해 중복을 없앤다 (경로 길이순 + 부모 경로 해시 조회)
         long dedup = 0;
@@ -733,6 +734,65 @@ public partial class MainWindow : Window
     }
 
     // parent_path 로 폴더 행을 트리로 잇는다 (copilot 과 그 하위 폴더, home 하위 디렉터리 등)
+    // 표시용 사용 기록 합산: 폴더 기록이 없는 폴더는 그 폴더의 파일-사용 기록으로 대체하고,
+    // 이후 트리 아래에서 위로 자식 폴더 기록을 부모에 합산한다.
+    // (수집기는 가장 가까운 기존 폴더 ID에 귀속하므로, 자식 폴더 행이 생기기 전의 접근은
+    //  부모 기록이나 파일 기록으로만 남아 정확한 폴더 ID만 조회하면 전부 "-"가 된다)
+    private void AggregateUsageRollup(SqliteConnection conn)
+    {
+        try
+        {
+            var byId = new Dictionary<long, FolderItem>();
+            foreach (var it in _all) byId[it.Id] = it;
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText =
+                "SELECT fi.folder_id, min(pfu.first_seen_at), max(COALESCE(pfu.last_seen_at, pfu.first_seen_at)), sum(pfu.hits), max(pfu.last_seen_at) " +
+                "FROM program_file_usage pfu JOIN files fi ON fi.id = pfu.file_id WHERE fi.is_present = 1 GROUP BY fi.folder_id";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (r.IsDBNull(0) || !byId.TryGetValue(r.GetInt64(0), out var it)) continue;
+                if (it.FirstUsedAt == null && !r.IsDBNull(1)) it.FirstUsedAt = r.GetString(1);
+                if (it.LastUsedAt == null && !r.IsDBNull(2)) it.LastUsedAt = r.GetString(2);
+                if (it.Hits == null && !r.IsDBNull(3)) it.Hits = r.GetInt64(3);
+                if (!it.HasDetailUsage && !r.IsDBNull(4)) it.HasDetailUsage = true;
+            }
+            r.Close();
+        }
+        catch
+        {
+            // program_file_usage/files 테이블이 아직 없는 DB
+        }
+
+        static (string? First, string? Last, long? Hits, bool Detail) Merge(
+            (string? First, string? Last, long? Hits, bool Detail) a,
+            (string? First, string? Last, long? Hits, bool Detail) b)
+        {
+            string? first = a.First == null ? b.First
+                : b.First == null ? a.First
+                : string.CompareOrdinal(a.First, b.First) <= 0 ? a.First : b.First;
+            string? last = a.Last == null ? b.Last
+                : b.Last == null ? a.Last
+                : string.CompareOrdinal(a.Last, b.Last) >= 0 ? a.Last : b.Last;
+            long? hits = a.Hits == null && b.Hits == null ? null : (a.Hits ?? 0) + (b.Hits ?? 0);
+            return (first, last, hits, a.Detail || b.Detail);
+        }
+
+        (string? First, string? Last, long? Hits, bool Detail) Roll(FolderItem n)
+        {
+            (string? First, string? Last, long? Hits, bool Detail) agg =
+                (n.FirstUsedAt, n.LastUsedAt, n.Hits, n.HasDetailUsage);
+            foreach (var ch in n.Children) agg = Merge(agg, Roll(ch));
+            n.FirstUsedAt = agg.First;
+            n.LastUsedAt = agg.Last;
+            n.Hits = agg.Hits;
+            n.HasDetailUsage = agg.Detail;
+            return agg;
+        }
+
+        foreach (var root in _roots) Roll(root);
+    }
+
     private void BuildTree()
     {
         var byPath = new Dictionary<string, FolderItem>(StringComparer.OrdinalIgnoreCase);
@@ -1076,7 +1136,9 @@ public partial class MainWindow : Window
         TbDetails.Text =
             LF("DetailPath", it.Path) +
             LF("DetailProgram", it.BestProgram ?? L("NotLinked"), it.BestConfidence?.ToString() ?? "-") +
-            LF("DetailFirstLast", it.FirstUsedAt ?? "-", it.LastUsedAt ?? "-", it.Hits?.ToString() ?? "-") +
+            (it.FirstUsedAt == null && it.LastUsedAt == null && it.Hits == null
+                ? L("NoObservation") + "\n"
+                : LF("DetailFirstLast", it.FirstUsedAt ?? "-", it.LastUsedAt ?? "-", it.Hits?.ToString() ?? "-")) +
             LF("DetailInUse", it.InUseNow ? it.InUseBy : L("DetailNo")) +
             LF("DetailVerdict", it.OrphanTier ?? "-", it.OrphanReasons is null ? "" : "— " + it.OrphanReasons) +
             treeInfo +

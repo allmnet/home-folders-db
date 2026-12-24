@@ -36,11 +36,11 @@ public static class InUseCheck
     {
         string root = it.Path.TrimEnd('\\');
         foreach (var (pid, exe) in exes)
-            if (IsUnder(exe, root)) return $"실행 중: {Path.GetFileName(exe)} (PID {pid})";
+            if (IsUnder(exe, root)) return LanguageManager.Format("RunningExeFmt", Path.GetFileName(exe), pid);
         var files = SampleFiles(root, 200);
         if (files.Count == 0) return null;
         var users = RmUsers(files);
-        return users.Count > 0 ? "파일 사용 중: " + string.Join(", ", users.Take(5)) : null;
+        return users.Count > 0 ? LanguageManager.Format("FileInUseFmt", string.Join(", ", users.Take(5))) : null;
     }
 
     private static bool IsUnder(string path, string root) =>

@@ -195,7 +195,7 @@ subtree_enabled=1
 track_files=0
 subdir_min_mb=10
 dot_subdir_min_mb=1
-auto_scan_on_request=0
+ui_language=en
 exclude=C:\Windows\Temp
 ```
 
@@ -209,9 +209,11 @@ exclude=C:\Windows\Temp
   프로그램↔파일 사용 기록(`program_file_usage`)을 저장한다. UI 설정 패널의 체크박스 또는
   `home-cleanup-ui.exe --set-subtree on|off`, `--set-track-files on|off` 로 바꿀 수 있다.
   바뀐 값은 다음 스캔·수집기 재시작부터 적용된다.
-- 트레이 UI 자동 시작은 UI 설정 패널의 "로그온 시 트레이 아이콘 자동 실행" 또는
-  `home-cleanup-ui.exe --set-ui-autostart on` 으로 `HKCU\...\Run\HomeCleanupUi` 에
-  `"home-cleanup-ui.exe" --tray` 를 등록한다(끄기는 `off`).
+- 트레이 UI 자동 시작은 "서비스로 실행"을 켤 때 함께 등록된다(끄면 함께 해제).
+  수동으로는 `home-cleanup-ui.exe --set-ui-autostart on` 으로
+  `HKCU\...\Run\HomeCleanupUi` 에 `"home-cleanup-ui.exe" --tray` 를 등록할 수 있다(끄기는 `off`).
+- UI 언어는 기본값이 영어(`ui_language=en`)이며, 설정 패널의 언어 선택 또는
+  `home-cleanup-ui.exe --set-ui-language ko` 로 한국어로 바꿀 수 있다.
 - 수집기는 이벤트 버퍼가 넘치면 `scan_requests` 테이블에 재스캔 요청을 남긴다.
 - 전체 스캔은 마지막에 보존 정책을 적용한다: 사라진 파일 기록(`is_present=0`)은 90일, 스캔 스냅샷(`scan_runs` 와 `*_seen_runs`)은 최근 30회만 유지한다.
 

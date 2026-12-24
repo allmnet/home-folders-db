@@ -73,15 +73,15 @@ public class FolderItem : INotifyPropertyChanged
             // 추적 subtree(예: copilot) 하위는 루트 기준 상대 경로로 보여준다
             if (RootType == "subtree" && SubtreeRootPath.Length > 0 &&
                 p.StartsWith(SubtreeRootPath + "\\", StringComparison.OrdinalIgnoreCase))
-                return $"[{SubtreeRootName} 하위] " + p.Substring(SubtreeRootPath.Length + 1);
+                return LanguageManager.Format("SubtreeUnder", SubtreeRootName) + p.Substring(SubtreeRootPath.Length + 1);
             string label = RootType switch
             {
                 "appdata_local" => "[Local] ",
                 "appdata_roaming" => "[Roaming] ",
                 "appdata_locallow" => "[LocalLow] ",
                 "home" or "home_subdir" or "home_dot_subdir" => "[Home] ",
-                "subtree" => "[하위] ",
-                "subtree_root" => "[하위 트리] ",
+                "subtree" => LanguageManager.Get("LabelSubtree"),
+                "subtree_root" => LanguageManager.Get("LabelSubtreeTree"),
                 _ => "",
             };
             if (p.StartsWith(HomeDir, StringComparison.OrdinalIgnoreCase))
@@ -102,15 +102,15 @@ public class FolderItem : INotifyPropertyChanged
         }
     }
 
-    public string InUseLabel => InUseNow ? "● 사용 중" : "";
+    public string InUseLabel => InUseNow ? LanguageManager.Get("InUseDot") : "";
 
     private static string Relative(DateTime t)
     {
         var age = DateTime.Now.Date - t.Date;
-        return age.Days <= 0 ? "오늘" : age.Days == 1 ? "어제"
-            : age.Days < 30 ? $"{age.Days}일 전"
-            : age.Days < 365 ? $"{age.Days / 30}개월 전"
-            : $"{age.Days / 365}년 전";
+        return age.Days <= 0 ? LanguageManager.Get("Today") : age.Days == 1 ? LanguageManager.Get("Yesterday")
+            : age.Days < 30 ? LanguageManager.Format("DaysAgo", age.Days)
+            : age.Days < 365 ? LanguageManager.Format("MonthsAgo", age.Days / 30)
+            : LanguageManager.Format("YearsAgo", age.Days / 365);
     }
 
     private static DateTime? Parse(string? s) =>
@@ -122,9 +122,9 @@ public class FolderItem : INotifyPropertyChanged
     {
         get
         {
-            if (Parse(LastUsedAt) is not { } t) return "관찰 기록 없음";
+            if (Parse(LastUsedAt) is not { } t) return LanguageManager.Get("NoObservation");
             string recent = HasDetailUsage && DateTime.Now - t < TimeSpan.FromHours(1) ? " ●" : "";
-            string origin = HasDetailUsage ? "" : " (최초 관찰)";
+            string origin = HasDetailUsage ? "" : LanguageManager.Get("FirstObservedOnly");
             return $"{t:yyyy-MM-dd} ({Relative(t)}){origin}" + recent;
         }
     }
@@ -157,6 +157,9 @@ public partial class MainWindow : Window
     private static readonly string Home =
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
+    private static string L(string key) => LanguageManager.Get(key);
+    private static string LF(string key, params object[] args) => LanguageManager.Format(key, args);
+
     private readonly ObservableCollection<FolderItem> _view = new();
     private List<FolderItem> _all = new();
     private readonly List<FolderItem> _roots = new();
@@ -164,7 +167,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _searchDebounce = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly DispatcherTimer _scanRequestTimer = new() { Interval = TimeSpan.FromMinutes(1) };
     private bool _scanning;
-    private bool _autoScanOnRequest;
+    private bool _settingLanguage;
     private long _totalDedupBytes; // 전체 합계(부모 안에 포함된 자식 폴더 크기는 제외)
     private string _dbPath = "";
     private bool _ready; // XAML 초기화 중 이벤트가 먼저 오는 것을 막는다
@@ -177,8 +180,9 @@ public partial class MainWindow : Window
 
     public MainWindow()
     {
-        InitializeComponent();
         var cfg = AppConfig.Load();
+        LanguageManager.Instance.SetLanguage(cfg.UiLanguage);
+        InitializeComponent();
         _dbPath = File.Exists(cfg.DbPath) ? cfg.DbPath : FindDb();
         // 지난번 필터 상태 복원 (_ready 전이라 이벤트는 무시됨)
         TbDays.Text = cfg.FilterDays.ToString();
@@ -188,23 +192,36 @@ public partial class MainWindow : Window
         CbExcludeInUse.IsChecked = cfg.FilterExcludeInUse;
         TbSearch.Text = cfg.FilterSearch;
         _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); ApplyFilters(); };
-        _autoScanOnRequest = cfg.AutoScanOnRequest;
-        _scanRequestTimer.Tick += ScanRequestTimer_Tick;
+        _scanRequestTimer.Tick += (_, _) => UpdateScanRequestBadge();
         _scanRequestTimer.Start();
         Grid.ItemsSource = _view;
         _ready = true;
         LoadData();
+        TbDetails.Text = L("DetailsHint");
         UpdateScanRequestBadge();
         InitTray();
         EnsureCollectorRunning();
-        // 자동 스캔이 켜져 있고 대기 요청이 있으면 시작 직후 바로 처리한다
-        if (_autoScanOnRequest && UpdateScanRequestBadge() > 0) _ = RunScanAsync();
     }
 
-    private async void ScanRequestTimer_Tick(object? sender, EventArgs e)
+    // 언어 변경: 즉시 적용하고 설정에 저장한 뒤 동적 문구를 다시 그린다
+    private void CbLanguage_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        long pending = UpdateScanRequestBadge();
-        if (pending > 0 && _autoScanOnRequest && !_scanning) await RunScanAsync();
+        if (!_ready || _settingLanguage || CbLanguage == null) return;
+        string lang = CbLanguage.SelectedIndex == 1 ? "ko" : "en";
+        if (lang == LanguageManager.Instance.Current) return;
+        LanguageManager.Instance.SetLanguage(lang);
+        var cfg = AppConfig.Load();
+        cfg.UiLanguage = lang;
+        cfg.Save();
+        _tray?.Dispose();
+        _tray = null;
+        _trayIcon?.Dispose();
+        _trayIcon = null;
+        InitTray();
+        UpdateScanRequestBadge();
+        LoadData();
+        TbDetails.Text = L("DetailsHint");
+        RefreshServiceUi();
     }
 
     // UI가 시작되면 수집기를 자동으로 시작한다.
@@ -214,7 +231,7 @@ public partial class MainWindow : Window
     {
         if (AppEnvironment.IsPackaged)
         {
-            TbStatus.Text += " · 스토어 버전 (백그라운드 수집 서비스는 데스크톱 설치본에서)";
+            TbStatus.Text += L("StoreVersionNote");
             return;
         }
         try
@@ -222,32 +239,32 @@ public partial class MainWindow : Window
             if (ServiceControl.Exists())
             {
                 TbStatus.Text += ServiceControl.IsRunning()
-                    ? " · 서비스가 수집 중"
-                    : " · 서비스 설치됨(중지 상태) — 트레이 메뉴에서 시작하세요";
+                    ? L("ServiceCollecting")
+                    : L("ServiceInstalledStopped");
                 UpdateCollectorMenu();
                 return;
             }
             if (Process.GetProcessesByName("home-usage").Length > 0)
             {
-                TbStatus.Text += " · 수집기 실행 중";
+                TbStatus.Text += L("CollectorRunning");
                 return;
             }
             string exe = AppConfig.FindCollectorExe();
             if (exe.Length == 0)
             {
-                TbStatus.Text += " · 수집기를 찾을 수 없음";
+                TbStatus.Text += L("CollectorNotFound");
                 return;
             }
             var started = Process.Start(new ProcessStartInfo(exe, $"--hide --db \"{_dbPath}\"")
             {
                 UseShellExecute = false,
             });
-            TbStatus.Text += started != null ? " · 수집기 자동 시작됨" : " · 수집기 시작 실패";
+            TbStatus.Text += started != null ? L("CollectorAutoStarted") : L("CollectorStartFailed");
             UpdateCollectorMenu();
         }
         catch (Exception ex)
         {
-            TbStatus.Text += " · 수집기 자동 시작 실패: " + ex.Message;
+            TbStatus.Text += LF("CollectorAutoStartFailed", ex.Message);
         }
     }
 
@@ -262,10 +279,10 @@ public partial class MainWindow : Window
             Visible = true,
         };
         var menu = new System.Windows.Forms.ContextMenuStrip();
-        var open = new System.Windows.Forms.ToolStripMenuItem("후보 목록 열기", null, (_, _) => ShowMain());
-        var deleted = new System.Windows.Forms.ToolStripMenuItem("삭제 목록", null, (_, _) => OpenDeletedWindow());
-        _collectorItem = new System.Windows.Forms.ToolStripMenuItem("수집기 시작", null, (_, _) => ToggleCollector());
-        var exit = new System.Windows.Forms.ToolStripMenuItem("종료", null, (_, _) => ExitApp());
+        var open = new System.Windows.Forms.ToolStripMenuItem(L("TrayOpenList"), null, (_, _) => ShowMain());
+        var deleted = new System.Windows.Forms.ToolStripMenuItem(L("TrayDeletedList"), null, (_, _) => OpenDeletedWindow());
+        _collectorItem = new System.Windows.Forms.ToolStripMenuItem(L("TrayStartCollector"), null, (_, _) => ToggleCollector());
+        var exit = new System.Windows.Forms.ToolStripMenuItem(L("TrayExit"), null, (_, _) => ExitApp());
         menu.Items.AddRange(new System.Windows.Forms.ToolStripItem[]
         {
             open, deleted,
@@ -302,9 +319,9 @@ public partial class MainWindow : Window
     {
         if (_collectorItem == null) return;
         if (ServiceControl.Exists())
-            _collectorItem.Text = ServiceControl.IsRunning() ? "서비스 중지" : "서비스 시작";
+            _collectorItem.Text = ServiceControl.IsRunning() ? L("TrayStopService") : L("TrayStartService");
         else
-            _collectorItem.Text = Process.GetProcessesByName("home-usage").Length > 0 ? "수집기 중지" : "수집기 시작";
+            _collectorItem.Text = Process.GetProcessesByName("home-usage").Length > 0 ? L("CollectorStop") : L("CollectorStart");
         RefreshServiceUi();
     }
 
@@ -314,7 +331,7 @@ public partial class MainWindow : Window
         if (TbServiceState == null) return;
         bool installed = ServiceControl.Exists();
         bool running = installed && ServiceControl.IsRunning();
-        TbServiceState.Text = installed ? (running ? "실행 중 ●" : "중지됨 ○") : "설치 안 됨";
+        TbServiceState.Text = installed ? (running ? L("SvcRunning") : L("SvcStopped")) : L("SvcNotInstalled");
         if (BtnSvcStart != null) BtnSvcStart.IsEnabled = installed && !running;
         if (BtnSvcStop != null) BtnSvcStop.IsEnabled = installed && running;
     }
@@ -326,7 +343,7 @@ public partial class MainWindow : Window
     {
         RefreshServiceUi();
         UpdateCollectorMenu();
-        TbSettingsStatus.Text = $"서비스 상태: {ServiceControl.StateText()} (방금 갱신됨)";
+        TbSettingsStatus.Text = LF("SvcStateUpdated", ServiceControl.StateText());
     }
 
     private async void ServiceStartStop(bool start)
@@ -334,7 +351,7 @@ public partial class MainWindow : Window
         try
         {
             ServiceControl.StartStop(start);
-            TbSettingsStatus.Text = start ? "서비스 시작 요청됨 (UAC 승인 대기 중일 수 있음)…" : "서비스 중지 요청됨…";
+            TbSettingsStatus.Text = start ? L("SvcStartRequested") : L("SvcStopRequested");
             // 승격된 PowerShell이 실제로 적용할 때까지 상태 변화를 기다렸다가 표시를 갱신한다
             // (UAC 승인에 시간이 걸릴 수 있어 최대 60초 대기)
             for (int i = 0; i < 120; i++)
@@ -344,14 +361,14 @@ public partial class MainWindow : Window
             }
             RefreshServiceUi();
             UpdateCollectorMenu();
-            TbSettingsStatus.Text = start ? $"서비스 상태: {ServiceControl.StateText()}" : $"서비스 상태: {ServiceControl.StateText()}";
+            TbSettingsStatus.Text = LF("SvcStateLine", ServiceControl.StateText());
         }
         catch (Exception ex)
         {
             // UAC 취소(1223) 등 실패 사유를 상태 라벨에도 남긴다 (설정 패널 하단 문구는 묻히기 쉬움)
             if (TbServiceState != null)
-                TbServiceState.Text = $"{ServiceControl.StateText()} (전환 실패: {ex.Message})";
-            TbSettingsStatus.Text = "서비스 전환 실패: " + ex.Message;
+                TbServiceState.Text = LF("SvcSwitchFailedFmt", ServiceControl.StateText(), ex.Message);
+            TbSettingsStatus.Text = LF("SvcToggleFailed", ex.Message);
         }
     }
 
@@ -375,12 +392,12 @@ public partial class MainWindow : Window
                 else
                 {
                     string exe = AppConfig.FindCollectorExe();
-                    if (exe.Length == 0) { TbStatus.Text = "수집기 exe를 찾을 수 없습니다"; return; }
+                    if (exe.Length == 0) { TbStatus.Text = L("CollectorExeNotFound"); return; }
                     Process.Start(new ProcessStartInfo(exe, $"--hide --db \"{_dbPath}\"") { UseShellExecute = false });
                 }
             }
         }
-        catch (Exception ex) { TbStatus.Text = "수집기 전환 실패: " + ex.Message; }
+        catch (Exception ex) { TbStatus.Text = LF("CollectorToggleFailed", ex.Message); }
         UpdateCollectorMenu();
     }
 
@@ -458,9 +475,10 @@ public partial class MainWindow : Window
         CbUsageDetail.IsChecked = cfg.UsageDetail;
         CbSubtree.IsChecked = cfg.SubtreeEnabled;
         CbTrackFiles.IsChecked = cfg.TrackFiles;
-        CbAutoScan.IsChecked = cfg.AutoScanOnRequest;
+        _settingLanguage = true;
+        CbLanguage.SelectedIndex = cfg.UiLanguage == "ko" ? 1 : 0;
+        _settingLanguage = false;
         CbService.IsChecked = _svcInitial = ServiceControl.Exists();
-        CbTrayAutostart.IsChecked = AppConfig.IsUiAutostartEnabled;
         RefreshServiceUi();
         CbMcp.IsChecked = _mcpInitial = McpConfig.IsEnabled();
         string exe = AppConfig.FindCollectorExe();
@@ -469,10 +487,9 @@ public partial class MainWindow : Window
         CbService.IsEnabled = !packaged;
         BtnSvcStart.IsEnabled = !packaged;
         BtnSvcStop.IsEnabled = !packaged;
-        CbTrayAutostart.IsEnabled = !packaged;
         CbMcp.IsEnabled = !packaged;
-        TbSettingsStatus.Text = $"설정 파일: {AppConfig.ConfigPath}" +
-            (packaged ? " · 스토어 버전: 서비스·자동 시작·MCP 등록은 데스크톱 설치본에서 사용" : "");
+        TbSettingsStatus.Text = LF("ConfigFileLine", AppConfig.ConfigPath) +
+            (packaged ? L("StoreSettingsNote") : "");
     }
 
     private void AddExclude_Click(object sender, RoutedEventArgs e)
@@ -506,8 +523,8 @@ public partial class MainWindow : Window
             cfg.UsageDetail = CbUsageDetail.IsChecked == true;
             cfg.SubtreeEnabled = CbSubtree.IsChecked == true;
             cfg.TrackFiles = CbTrackFiles.IsChecked == true;
-            cfg.AutoScanOnRequest = CbAutoScan.IsChecked == true;
-            _autoScanOnRequest = cfg.AutoScanOnRequest;
+            if (CbLanguage.SelectedIndex == 1) cfg.UiLanguage = "ko";
+            else if (CbLanguage.SelectedIndex == 0) cfg.UiLanguage = "en";
             cfg.Excludes.Clear();
             foreach (var item in LbExcludes.Items) cfg.Excludes.Add(item?.ToString() ?? "");
             cfg.Save();
@@ -515,19 +532,15 @@ public partial class MainWindow : Window
             string exe = TbCollectorExe.Text.Trim();
             // 실행 방식 통일: 레거시 수집기 로그온 자동시작(HKCU Run\home-usage)은 정리만 한다
             if (!packaged) AppConfig.ClearLegacyAutostart();
-            bool trayOn = CbTrayAutostart.IsChecked == true;
-            bool turnedOn = false;
-            // 서비스를 새로 켜면 트레이 UI도 로그온 시 자동 실행되게 함께 등록한다
-            if (CbService.IsChecked == true && CbService.IsChecked != _svcInitial)
-            {
-                if (!trayOn) { trayOn = true; turnedOn = true; CbTrayAutostart.IsChecked = true; }
-            }
+            bool trayOn = CbService.IsChecked == true;
+            bool turnedOn = trayOn && CbService.IsChecked != _svcInitial;
             if (!packaged) AppConfig.SetUiAutostart(trayOn);
-            string status = $"저장됨 · 예외 {cfg.Excludes.Count}개 · 트레이 자동 실행 {(trayOn ? "ON" : "OFF")}" +
-                            $" · 하위 트리 {(cfg.SubtreeEnabled ? "ON" : "OFF")} · 파일 추적 {(cfg.TrackFiles ? "ON" : "OFF")}";
-            if (turnedOn) status += " (서비스 켜짐으로 자동 등록)";
+            string status = LF("SavedStatus", cfg.Excludes.Count,
+                               cfg.SubtreeEnabled ? L("OnWord") : L("OffWord"),
+                               cfg.TrackFiles ? L("OnWord") : L("OffWord"));
+            if (turnedOn) status += L("ServiceAutoRegistered");
             if (oldSubtree != cfg.SubtreeEnabled || oldTrackFiles != cfg.TrackFiles)
-                status += " · 다음 스캔·수집기 재시작 후 적용";
+                status += L("ApplyAfterRestart");
 
             // MCP 활성화 토글: 켜면 OpenCode 설정에 등록되어 바로 사용 가능
             if (!packaged && CbMcp.IsChecked != _mcpInitial)
@@ -538,21 +551,21 @@ public partial class MainWindow : Window
             // 서비스 설치/제거: UAC 승인 창이 뜬다
             if (!packaged && CbService.IsChecked != _svcInitial)
             {
-                if (exe.Length == 0) status += " · 서비스 변경 실패: 수집기 exe 경로 필요";
+                if (exe.Length == 0) status += L("ServiceChangeFailedExe");
                 else
                 {
                     ServiceControl.SetInstalled(CbService.IsChecked == true, exe, cfg.DbPath);
-                    status += " · 서비스 변경 요청됨 (UAC 승인 후 적용)";
+                    status += L("ServiceChangeRequested");
                     _svcInitial = CbService.IsChecked == true;
                     if (CbService.IsChecked == true)
-                        status += " · 트레이 자동 실행도 함께 등록됨";
+                        status += L("TrayAlsoRegistered");
                 }
             }
             TbSettingsStatus.Text = status;
         }
         catch (Exception ex)
         {
-            TbSettingsStatus.Text = "저장 실패: " + ex.Message;
+            TbSettingsStatus.Text = LF("SaveFailed", ex.Message);
         }
     }
 
@@ -587,7 +600,7 @@ public partial class MainWindow : Window
         _roots.Clear();
         if (!File.Exists(_dbPath))
         {
-            TbStatus.Text = "DB 파일이 없습니다. 먼저 스캔을 실행하세요.";
+            TbStatus.Text = L("NoDbFile");
             ApplyFilters();
             return;
         }
@@ -663,7 +676,7 @@ public partial class MainWindow : Window
         ApplyFilters();
 
         // 필터/트리 상태와 무관하게 전체 로드 결과를 남길 수 있도록 개수는 상태줄에 포함된다
-        if (_all.Count == 0) TbStatus.Text = "표시할 폴더가 없습니다. 먼저 스캔을 실행하세요.";
+        if (_all.Count == 0) TbStatus.Text = L("NoFoldersToShow");
     }
 
     // parent_path 로 폴더 행을 트리로 잇는다 (copilot 과 그 하위 폴더, home 하위 디렉터리 등)
@@ -777,9 +790,9 @@ public partial class MainWindow : Window
         int observed = _all.Count(i => i.LastUsedAt is not null);
         long shownBytes = matched.Sum(i => i.SizeBytes);
         string shownNote = rows.Count != matched.Count
-            ? $"필터 일치 {matched.Count}개 (트리 {rows.Count}행 표시)"
-            : $"{matched.Count}개 표시";
-        TbStatus.Text = $"{shownNote} / 전체 {_all.Count}개 · 표시 합계 {FolderItem.Human(shownBytes)} · 전체 합계 {FolderItem.Human(_totalDedupBytes)} (하위 폴더 중복 제외) · 관찰된 폴더 {observed}개";
+            ? LF("FilterMatchTree", matched.Count, rows.Count)
+            : LF("ShowingCount", matched.Count);
+        TbStatus.Text = LF("StatusLine", shownNote, _all.Count, FolderItem.Human(shownBytes), FolderItem.Human(_totalDedupBytes), observed);
     }
 
     private void Filter_Changed(object sender, RoutedEventArgs e) => ApplyFilters();
@@ -862,8 +875,8 @@ public partial class MainWindow : Window
         catch
         {
         }
-        BtnScan.Content = n > 0 ? $"지금 스캔 ({n})" : "지금 스캔";
-        BtnScan.ToolTip = n > 0 ? $"수집기 재스캔 요청 {n}건 — 스캔하면 처리됩니다" : "전체 스캔 실행";
+        BtnScan.Content = n > 0 ? LF("ScanNowCount", n) : L("ScanNow");
+        BtnScan.ToolTip = n > 0 ? LF("ScanTooltipPending", n) : L("ScanTooltipRun");
         return n;
     }
 
@@ -910,14 +923,14 @@ public partial class MainWindow : Window
         string exe = McpConfig.FindHomeDbExe();
         if (exe.Length == 0 || !File.Exists(exe))
         {
-            TbStatus.Text = "home-db.exe를 찾을 수 없습니다 (native\\db\\build\\Release 에 빌드)";
+            TbStatus.Text = L("HomeDbNotFound");
             return;
         }
         _scanning = true;
         long requestUpto = MaxScanRequestId();
         BtnScan.IsEnabled = false;
-        BtnScan.Content = "스캔 중...";
-        TbStatus.Text = "스캔 실행 중... 완료되면 목록이 자동 갱신됩니다";
+        BtnScan.Content = L("ScanningDots");
+        TbStatus.Text = L("ScanRunningStatus");
         try
         {
             var psi = new ProcessStartInfo(exe)
@@ -944,17 +957,17 @@ public partial class MainWindow : Window
             {
                 TryClearScanRequests(requestUpto);
                 LoadData();
-                TbStatus.Text = "스캔 완료 · 목록 새로고침됨";
+                TbStatus.Text = L("ScanDoneStatus");
             }
             else
             {
                 var tail = log.ToString().Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).TakeLast(3);
-                TbStatus.Text = $"스캔 실패 (exit {p.ExitCode}) · {string.Join(" | ", tail)}";
+                TbStatus.Text = LF("ScanFailedStatus", p.ExitCode, string.Join(" | ", tail));
             }
         }
         catch (Exception ex)
         {
-            TbStatus.Text = "스캔 실행 실패: " + ex.Message;
+            TbStatus.Text = LF("ScanRunFailed", ex.Message);
         }
         finally
         {
@@ -967,23 +980,23 @@ public partial class MainWindow : Window
     private void Grid_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         int selected = Grid.SelectedItems.Count;
-        BtnDelete.Content = selected > 0 ? $"선택한 {selected}개 휴지통으로 보내기" : "선택 항목 휴지통으로 보내기";
+        BtnDelete.Content = selected > 0 ? LF("SelectedCountDelete", selected) : L("DeleteSelected");
         if (Grid.SelectedItem is not FolderItem it)
         {
-            TbDetails.Text = "행을 선택하면 프로그램·근거·사용 기록이 여기에 표시됩니다.";
+            TbDetails.Text = L("DetailsHint");
             return;
         }
         string treeInfo = it.HasChildren
             ? (it.RootType == "subtree"
-                ? $"\n트리: [{it.SubtreeRootName} 하위] {it.Depth}단계 · 직접 하위 폴더 {it.Children.Count}개 (▸/▾ 로 펼침)"
-                : $"\n트리: 직접 하위 폴더 {it.Children.Count}개 (▸/▾ 로 펼침)")
+                ? LF("TreeInfoSub", it.SubtreeRootName, it.Depth, it.Children.Count)
+                : LF("TreeInfoPlain", it.Children.Count))
             : "";
         TbDetails.Text =
-            $"경로: {it.Path}\n" +
-            $"프로그램: {it.BestProgram ?? "(미연결)"} (신뢰도 {it.BestConfidence?.ToString() ?? "-"})\n" +
-            $"최초 사용: {it.FirstUsedAt ?? "-"} / 마지막 사용: {it.LastUsedAt ?? "-"} / HIT {it.Hits?.ToString() ?? "-"}\n" +
-            $"사용중: {(it.InUseNow ? it.InUseBy : "아니오")}\n" +
-            $"판정: {it.OrphanTier ?? "-"} {(it.OrphanReasons is null ? "" : "— " + it.OrphanReasons)}" +
+            LF("DetailPath", it.Path) +
+            LF("DetailProgram", it.BestProgram ?? L("NotLinked"), it.BestConfidence?.ToString() ?? "-") +
+            LF("DetailFirstLast", it.FirstUsedAt ?? "-", it.LastUsedAt ?? "-", it.Hits?.ToString() ?? "-") +
+            LF("DetailInUse", it.InUseNow ? it.InUseBy : L("DetailNo")) +
+            LF("DetailVerdict", it.OrphanTier ?? "-", it.OrphanReasons is null ? "" : "— " + it.OrphanReasons) +
             treeInfo +
             FileTrackingSummary(it);
     }
@@ -1006,7 +1019,7 @@ public partial class MainWindow : Window
                 if (!r.Read()) return "";
                 long count = r.GetInt64(0);
                 long bytes = r.GetInt64(1);
-                if (count == 0) return "\n개별 파일: 기록 없음 (파일 추적 OFF 이거나 아직 스캔 전)";
+                if (count == 0) return L("FilesNone");
                 string used = "";
                 using (var cmd2 = conn.CreateCommand())
                 {
@@ -1024,10 +1037,10 @@ public partial class MainWindow : Window
                     using var r2 = cmd2.ExecuteReader();
                     var parts = new List<string>();
                     while (r2.Read())
-                        parts.Add($"{r2.GetString(0)}→{r2.GetString(1)} ({r2.GetInt64(2)}회, {r2.GetString(3)})");
-                    if (parts.Count > 0) used = " · 사용: " + string.Join("; ", parts);
+                        parts.Add(LF("FileUsedByPart", r2.GetString(0), r2.GetString(1), r2.GetInt64(2), r2.GetString(3)));
+                    if (parts.Count > 0) used = L("FilesUsedPrefix") + string.Join("; ", parts);
                 }
-                return $"\n개별 파일: {count}개 ({FolderItem.Human(bytes)}){used}";
+                return LF("FilesSummary", count, FolderItem.Human(bytes), used);
             }
         }
         catch
@@ -1052,7 +1065,7 @@ public partial class MainWindow : Window
         var items = Grid.SelectedItems.Cast<FolderItem>().ToList();
         if (items.Count == 0)
         {
-            TbStatus.Text = "선택된 항목이 없습니다";
+            TbStatus.Text = L("NoSelection");
             return;
         }
         // 부모와 자식을 함께 선택한 경우 자식은 부모 삭제에 포함되므로 부모만 처리한다
@@ -1067,7 +1080,7 @@ public partial class MainWindow : Window
         // DB 플래그(스캔 시점)에 더해 실행 중 프로세스·열린 파일을 지금 다시 확인한다.
         // (프로세스 열거·Restart Manager 호출이 느릴 수 있어 UI 스레드 밖에서 수행)
         BtnDelete.IsEnabled = false;
-        TbStatus.Text = "삭제 전 사용 중 여부 확인 중...";
+        TbStatus.Text = L("CheckingInUse");
         var blocked = new List<FolderItem>();
         var reasons = new List<string>();
         var targets = new List<FolderItem>();
@@ -1084,14 +1097,14 @@ public partial class MainWindow : Window
                     string? why;
                     if (it.InUseNow)
                     {
-                        why = $"{it.Name}: 사용 중 ({it.InUseBy})";
+                        why = LF("BusyOwn", it.Name, it.InUseBy);
                     }
                     else
                     {
                         string prefix = DirPrefix(it.Path);
                         var child = _all.FirstOrDefault(d => d.InUseNow &&
                             d.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-                        if (child != null) why = $"{child.Name}: 하위 폴더 사용 중 ({child.InUseBy})";
+                        if (child != null) why = LF("BusyChild", child.Name, child.InUseBy);
                         else why = InUseCheck.LiveBusy(it, exes);
                     }
                     if (why != null)
@@ -1106,7 +1119,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            TbStatus.Text = "사용 중 확인 실패: " + ex.Message;
+            TbStatus.Text = LF("InUseCheckFailed", ex.Message);
             return;
         }
         finally
@@ -1115,17 +1128,16 @@ public partial class MainWindow : Window
         }
         if (targets.Count == 0)
         {
-            TbStatus.Text = blocked.Count > 0 ? "선택 항목이 모두 사용 중(하위 폴더 포함)이라 보낼 수 없습니다" : "선택된 항목이 없습니다";
+            TbStatus.Text = blocked.Count > 0 ? L("AllBusy") : L("NoSelection");
             return;
         }
         var ok = System.Windows.MessageBox.Show(
-            $"{targets.Count}개 항목 ({FolderItem.Human(targets.Sum(i => i.SizeBytes))})을 휴지통으로 보낼까요?\n" +
-            "휴지통에서 복원할 수 있습니다." +
+            LF("DeleteConfirm", targets.Count, FolderItem.Human(targets.Sum(i => i.SizeBytes))) +
             (blocked.Count > 0
-                ? $"\n사용 중인 항목 {blocked.Count}개(하위 폴더 포함)는 제외됩니다." +
+                ? LF("DeleteConfirmExcluded", blocked.Count) +
                   (reasons.Count > 0 ? "\n - " + string.Join("\n - ", reasons) : "")
                 : ""),
-            "확인", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            L("ConfirmTitle"), MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (ok != MessageBoxResult.Yes) return;
 
         int done = 0;
@@ -1137,7 +1149,7 @@ public partial class MainWindow : Window
             if (!it.Path.Equals(Home, StringComparison.OrdinalIgnoreCase) &&
                 !it.Path.StartsWith(Home + "\\", StringComparison.OrdinalIgnoreCase))
             {
-                errors.Add($"{it.Path} (허용 범위 밖)");
+                errors.Add($"{it.Path} {L("OutsideAllowedRange")}");
                 continue;
             }
             try
@@ -1148,7 +1160,7 @@ public partial class MainWindow : Window
                 // 이동이 실제로 끝났는지 확인하기 전에는 DB 를 갱신하지 않는다
                 if (existed && (Directory.Exists(it.Path) || File.Exists(it.Path)))
                 {
-                    errors.Add($"{it.Path} (휴지통 이동 미완료)");
+                    errors.Add($"{it.Path} {L("RecycleIncomplete")}");
                     continue;
                 }
                 using var cmd = conn.CreateCommand();
@@ -1175,9 +1187,9 @@ public partial class MainWindow : Window
             }
         }
         LoadData();
-        TbStatus.Text = $"휴지통으로 보냄 {done}개" +
-                        (blocked.Count > 0 ? $" · 사용 중 제외 {blocked.Count}개" : "") +
-                        (errors.Count > 0 ? $" · 실패 {errors.Count}개 ({errors[0]})" : "");
+        TbStatus.Text = LF("RecycledCount", done) +
+                        (blocked.Count > 0 ? LF("BlockedExcluded", blocked.Count) : "") +
+                        (errors.Count > 0 ? LF("ErrorsSummary", errors.Count, errors[0]) : "");
     }
 
     // ------------------------------------------------------------------ 휴지통 (SHFileOperation)
@@ -1212,8 +1224,8 @@ public partial class MainWindow : Window
             fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
         };
         int rc = SHFileOperation(ref op);
-        if (rc != 0) throw new IOException($"휴지통 이동 실패 (code {rc})");
-        if (op.fAnyOperationsAborted) throw new IOException("휴지통 이동이 중단되었습니다");
+        if (rc != 0) throw new IOException(LF("RecycleFailedCode", rc));
+        if (op.fAnyOperationsAborted) throw new IOException(L("RecycleAborted"));
         _ = isDir;
     }
 }

@@ -142,11 +142,11 @@ public static class McpConfig
 
     public static string SetEnabled(bool on, string homeDbExe, string dbPath)
     {
-        if (!File.Exists(ConfigPath)) return $"설정 파일 없음: {ConfigPath}";
-        if (on && (homeDbExe.Length == 0 || !File.Exists(homeDbExe))) return "home-db.exe 를 찾을 수 없습니다";
+        if (!File.Exists(ConfigPath)) return LanguageManager.Format("McpConfigMissing", ConfigPath);
+        if (on && (homeDbExe.Length == 0 || !File.Exists(homeDbExe))) return LanguageManager.Get("McpExeNotFound");
         string s = File.ReadAllText(ConfigPath);
         int root = Jsonc.Skip(s, 0, s.Length);
-        if (root >= s.Length || s[root] != '{') return "JSONC 루트 오브젝트를 찾을 수 없습니다";
+        if (root >= s.Length || s[root] != '{') return LanguageManager.Get("McpRootNotFound");
         int rootEnd = Jsonc.MatchBracket(s, root, s.Length);
         string entryJson =
             "\"home-db\": {\n" +
@@ -158,7 +158,7 @@ public static class McpConfig
         var mcp = Jsonc.FindMember(s, root, rootEnd, "mcp");
         if (mcp is null)
         {
-            if (!on) return "MCP 항목이 이미 없습니다 (비활성 상태)";
+            if (!on) return LanguageManager.Get("McpAlreadyAbsent");
             // 루트에 mcp 오브젝트를 새로 넣는다
             string ins = $"\"mcp\": {{\n    {entryJson}\n  }},\n  ";
             s = s.Insert(root + 1, "\n  " + ins);
@@ -185,7 +185,7 @@ public static class McpConfig
             }
             else
             {
-                if (!on) return "MCP 항목이 이미 없습니다 (비활성 상태)";
+                if (!on) return LanguageManager.Get("McpAlreadyAbsent");
                 int close = mcp.Value.valueEnd - 1; // '}'
                 int last = Jsonc.Skip(s, mcp.Value.valueStart + 1, close);
                 // 마지막 멤버 뒤에 쉼표가 있는지 확인
@@ -196,7 +196,7 @@ public static class McpConfig
             }
         }
         File.WriteAllText(ConfigPath, s, new UTF8Encoding(false));
-        return $"MCP home-db {(on ? "활성화" : "비활성화")} 완료";
+        return LanguageManager.Format("McpDone", on ? LanguageManager.Get("McpEnabledWord") : LanguageManager.Get("McpDisabledWord"));
     }
 }
 
@@ -205,8 +205,8 @@ public static class ServiceControl
 {
     public static string StateText()
     {
-        if (!Exists()) return "설치 안 됨";
-        return IsRunning() ? "실행 중" : "중지됨";
+        if (!Exists()) return LanguageManager.Get("SvcNotInstalled");
+        return IsRunning() ? LanguageManager.Get("SvcRunning") : LanguageManager.Get("SvcStopped");
     }
 
     public static bool IsRunning()
@@ -262,7 +262,7 @@ public static class ServiceControl
     {
         string coreDir = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(collectorExe)!, "..", ".."));
         string script = Path.Combine(coreDir, on ? "install_service.ps1" : "uninstall_service.ps1");
-        if (!File.Exists(script)) throw new FileNotFoundException("서비스 스크립트를 찾을 수 없습니다", script);
+        if (!File.Exists(script)) throw new FileNotFoundException(LanguageManager.Get("SvcScriptNotFound"), script);
         string args = on
             ? $"-NoProfile -ExecutionPolicy Bypass -File \"{script}\" -Database \"{dbPath}\" -Exe \"{collectorExe}\""
             : $"-NoProfile -ExecutionPolicy Bypass -File \"{script}\"";

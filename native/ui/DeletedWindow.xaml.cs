@@ -40,11 +40,11 @@ public partial class DeletedWindow : Window
                 while (r.Read())
                     items.Add(new DeletedItem
                     {
-                        Kind = "휴지통 이동",
+                        Kind = LanguageManager.Get("KindRecycle"),
                         Path = r.IsDBNull(0) ? "" : r.GetString(0),
                         Size = r.IsDBNull(1) ? "" : FolderItem.Human(r.GetInt64(1)),
                         Time = r.IsDBNull(2) ? "" : r.GetString(2),
-                        Note = "복원 가능 (휴지통)",
+                        Note = LanguageManager.Get("NoteRestorable"),
                     });
             }
             using (var cmd = conn.CreateCommand())
@@ -54,20 +54,20 @@ public partial class DeletedWindow : Window
                 while (r.Read())
                     items.Add(new DeletedItem
                     {
-                        Kind = "사라진 폴더",
+                        Kind = LanguageManager.Get("KindMissingFolder"),
                         Path = r.IsDBNull(0) ? "" : r.GetString(0),
                         Size = r.IsDBNull(1) ? "" : FolderItem.Human(r.GetInt64(1)),
                         Time = r.IsDBNull(2) ? "" : r.GetString(2),
-                        Note = "마지막으로 확인된 시각",
+                        Note = LanguageManager.Get("NoteLastSeen"),
                     });
             }
         }
         catch (Exception ex)
         {
-            TbInfo.Text = "DB 읽기 실패: " + ex.Message;
+            TbInfo.Text = LanguageManager.Format("DbReadFailed", ex.Message);
         }
         Grid.ItemsSource = items;
-        TbInfo.Text = $"{items.Count}개 항목";
+        TbInfo.Text = LanguageManager.Format("ItemsCount", items.Count);
     }
 
     private void Refresh_Click(object sender, RoutedEventArgs e) => LoadData();

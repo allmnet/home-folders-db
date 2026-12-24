@@ -37,7 +37,7 @@ public partial class StaleFilesWindow : Window
         if (string.IsNullOrEmpty(iso)) return "-";
         if (!DateTimeOffset.TryParse(iso, out var t)) return iso;
         int days = Math.Max((int)(DateTimeOffset.Now - t).TotalDays, 0);
-        return $"{t:yyyy-MM-dd} ({days}일 전)";
+        return $"{t:yyyy-MM-dd} ({LanguageManager.Format("DaysAgo", days)})";
     }
 
     private void LoadData()
@@ -82,12 +82,12 @@ public partial class StaleFilesWindow : Window
                 });
             }
             Grid.ItemsSource = items;
-            TbInfo.Text = $"{items.Count}개 · {FolderItem.Human(items.Sum(i => i.SizeBytes))}";
+            TbInfo.Text = LanguageManager.Format("InfoCountSize", items.Count, FolderItem.Human(items.Sum(i => i.SizeBytes)));
         }
         catch (Exception ex)
         {
             Grid.ItemsSource = items;
-            TbInfo.Text = "DB 읽기 실패: " + ex.Message;
+            TbInfo.Text = LanguageManager.Format("DbReadFailed", ex.Message);
         }
     }
 

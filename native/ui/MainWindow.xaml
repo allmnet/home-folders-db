@@ -74,8 +74,19 @@
                 <ListBox x:Name="LbExcludes" Height="84" FontFamily="Consolas"/>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <CheckBox x:Name="CbUsageDetail" Content="{local:Loc UsageDetail}" Margin="0,0,18,0" VerticalAlignment="Center"/>
-                    <CheckBox x:Name="CbMcp" Content="{local:Loc McpEnable}" VerticalAlignment="Center"/>
+                    <CheckBox x:Name="CbMcp" Content="{local:Loc McpEnable}" VerticalAlignment="Center" Checked="McpToggle_Changed" Unchecked="McpToggle_Changed"/>
                 </StackPanel>
+                <Border Margin="0,6,0,0" Padding="8" Background="#F7F7F7" BorderBrush="#DDD" BorderThickness="1" CornerRadius="3">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,4">
+                            <Button DockPanel.Dock="Right" Content="{local:Loc Copy}" Width="70" Margin="8,0,0,0" Click="CopyMcpSnippet_Click"/>
+                            <TextBlock Text="{local:Loc McpSnippetLabel}" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#444"/>
+                        </DockPanel>
+                        <TextBox x:Name="TbMcpSnippet" FontFamily="Consolas" FontSize="12" IsReadOnly="True"
+                                 TextWrapping="Wrap" AcceptsReturn="True" MinHeight="72" MaxHeight="140"
+                                 VerticalScrollBarVisibility="Auto" Background="#FCFCFC"/>
+                    </StackPanel>
+                </Border>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <CheckBox x:Name="CbSubtree" Content="{local:Loc SubtreeTrack}" VerticalAlignment="Center"/>
                 </StackPanel>

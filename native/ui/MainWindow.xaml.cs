@@ -470,6 +470,45 @@ public partial class MainWindow : Window
         if (SettingsPanel.Visibility == Visibility.Visible) LoadSettingsUi();
     }
 
+    private string BuildMcpSnippet()
+    {
+        string exe = McpConfig.FindHomeDbExe();
+        if (string.IsNullOrWhiteSpace(exe)) exe = @"C:\path\to\home-db.exe";
+        string db = _dbPath;
+        if (string.IsNullOrWhiteSpace(db)) db = @"C:\path\to\home_folders.db";
+        bool enabled = CbMcp?.IsChecked == true;
+        return "{\n  \"mcp\": {\n    \"home-db\": {\n      \"type\": \"local\",\n"
+            + "      \"command\": [\n"
+            + "        \"" + Jsonc.Escape(exe) + "\",\n"
+            + "        \"mcp\",\n"
+            + "        \"--db\",\n"
+            + "        \"" + Jsonc.Escape(db) + "\"\n"
+            + "      ],\n"
+            + "      \"enabled\": " + (enabled ? "true" : "false") + "\n"
+            + "    }\n  }\n}";
+    }
+
+    private void RefreshMcpSnippet()
+    {
+        if (TbMcpSnippet != null) TbMcpSnippet.Text = BuildMcpSnippet();
+    }
+
+    private void McpToggle_Changed(object sender, RoutedEventArgs e) => RefreshMcpSnippet();
+
+    private void CopyMcpSnippet_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            RefreshMcpSnippet();
+            System.Windows.Clipboard.SetText(TbMcpSnippet.Text);
+            TbSettingsStatus.Text = L("Copied");
+        }
+        catch (Exception ex)
+        {
+            TbSettingsStatus.Text = LF("CopyFailed", ex.Message);
+        }
+    }
+
     private void LoadSettingsUi()
     {
         var cfg = AppConfig.Load();
@@ -501,6 +540,7 @@ public partial class MainWindow : Window
         CbMcp.IsEnabled = !packaged;
         TbSettingsStatus.Text = LF("ConfigFileLine", AppConfig.ConfigPath) +
             (packaged ? L("StoreSettingsNote") : "");
+        RefreshMcpSnippet();
     }
 
     private void AddExclude_Click(object sender, RoutedEventArgs e)

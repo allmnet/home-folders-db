@@ -165,12 +165,10 @@
             </ScrollViewer>
         </Border>
 
-        <!-- 액션 -->
+        <!-- 액션 (삭제는 Delete 키 / 우클릭 메뉴로 수행 - 상태줄이 버튼에 가려지지 않도록 별도 버튼은 두지 않는다) -->
         <DockPanel Grid.Row="5">
-            <Button x:Name="BtnDelete" DockPanel.Dock="Right" Content="{local:Loc DeleteSelected}"
-                    MinWidth="240" Height="38" FontSize="14" FontWeight="SemiBold"
-                    Background="#FDE7E9" Click="DeleteSelected_Click"/>
-            <TextBlock x:Name="TbStatus" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold" Text="{local:Loc Ready}"/>
+            <TextBlock x:Name="TbStatus" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" Text="{local:Loc Ready}"/>
         </DockPanel>
     </Grid>
 </Window>

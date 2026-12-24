@@ -167,6 +167,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _searchDebounce = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly DispatcherTimer _scanRequestTimer = new() { Interval = TimeSpan.FromMinutes(1) };
     private bool _scanning;
+    private bool _deleting;
     private bool _settingLanguage;
     private long _totalDedupBytes; // 전체 합계(부모 안에 포함된 자식 폴더 크기는 제외)
     private string _dbPath = "";
@@ -1025,8 +1026,6 @@ public partial class MainWindow : Window
 
     private void Grid_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        int selected = Grid.SelectedItems.Count;
-        BtnDelete.Content = selected > 0 ? LF("SelectedCountDelete", selected) : L("DeleteSelected");
         if (Grid.SelectedItem is not FolderItem it)
         {
             TbDetails.Text = L("DetailsHint");
@@ -1106,7 +1105,7 @@ public partial class MainWindow : Window
 
     private async void DeleteSelected_Click(object sender, RoutedEventArgs e)
     {
-        if (!BtnDelete.IsEnabled) return; // 사용 중 확인 중 재진입 방지
+        if (_deleting) return; // 사용 중 확인 중 재진입 방지
         var items = Grid.SelectedItems.Cast<FolderItem>().ToList();
         if (items.Count == 0)
         {
@@ -1124,7 +1123,7 @@ public partial class MainWindow : Window
         // 자신 또는 하위 폴더가 사용 중이면 삭제하지 않는다.
         // DB 플래그(스캔 시점)에 더해 실행 중 프로세스·열린 파일을 지금 다시 확인한다.
         // (프로세스 열거·Restart Manager 호출이 느릴 수 있어 UI 스레드 밖에서 수행)
-        BtnDelete.IsEnabled = false;
+        _deleting = true;
         TbStatus.Text = L("CheckingInUse");
         var blocked = new List<FolderItem>();
         var reasons = new List<string>();
@@ -1169,7 +1168,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            BtnDelete.IsEnabled = true;
+            _deleting = false;
         }
         if (targets.Count == 0)
         {

@@ -900,71 +900,73 @@ public partial class MainWindow : Window
         BtnExpandToggle.Content = allExpanded ? L("CollapseAll") : L("ExpandAll");
     }
 
-    // 대기 중인 재스캔 요청을 초기화한다 (목록도 다시 불러온다)
+    // 전체 데이터베이스 초기화 (스캔/사용 기록/파일 추적/스냅샷/휴지통 기록)
     private void ResetRequests_Click(object sender, RoutedEventArgs e)
     {
         var cfg = AppConfig.Load();
         _dbPath = File.Exists(cfg.DbPath) ? cfg.DbPath : FindDb();
-        long pending = 0;
+        var ok = System.Windows.MessageBox.Show(
+            L("ResetConfirm"), L("ConfirmTitle"),
+            MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (ok != MessageBoxResult.Yes) return;
         try
         {
             using var conn = OpenDb();
             conn.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT count(*) FROM scan_requests";
-            pending = Convert.ToInt64(cmd.ExecuteScalar() ?? 0);
-        }
-        catch
-        {
-        }
-        if (pending > 0)
-        {
-            var ok = System.Windows.MessageBox.Show(
-                LF("ResetConfirm", pending), L("ConfirmTitle"),
-                MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (ok == MessageBoxResult.Yes)
+            using (var pragma = conn.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA foreign_keys=OFF;";
+                pragma.ExecuteNonQuery();
+            }
+            var tables = new[] {
+                "old_file_snapshot_items","old_file_snapshots","program_file_usage","files",
+                "program_folder_usage","folder_program_seen_runs","folder_seen_runs","program_seen_runs",
+                "folder_programs","executables","folder_flags","folder_notes","known_mappings",
+                "folders","programs","scan_requests","scan_runs","recycled_items","tistory_posts"
+            };
+            foreach (var t in tables)
             {
                 try
                 {
-                    using var conn = OpenDb();
-                    conn.Open();
                     using var cmd = conn.CreateCommand();
-                    cmd.CommandText = "DELETE FROM scan_requests";
+                    cmd.CommandText = "DELETE FROM " + t + ";";
                     cmd.ExecuteNonQuery();
                 }
-                catch
-                {
-                }
+                catch { }
             }
+            try
+            {
+                using var seq = conn.CreateCommand();
+                seq.CommandText = "DELETE FROM sqlite_sequence;";
+                seq.ExecuteNonQuery();
+            }
+            catch { }
+            using (var pragma = conn.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA foreign_keys=ON;";
+                pragma.ExecuteNonQuery();
+            }
+        }
+        catch (Exception ex)
+        {
+            TbStatus.Text = ex.Message;
+            return;
         }
         LoadData();
         UpdateScanRequestBadge();
-        TbStatus.Text = pending > 0 ? LF("ResetDone", pending) : L("NoPendingRequests");
+        TbStatus.Text = L("ResetDone");
     }
 
-    // 오래된 파일 목록 창 (개별 파일 추적 결과에서 N일 이상 접근 없는 파일)
+    // 오래된 파일 목록 창 (개별 파일 추적 결과에서 N일 이상 미접근 파일)
     private void OpenStaleFiles_Click(object sender, RoutedEventArgs e) =>
         new StaleFilesWindow(_dbPath) { Owner = this }.Show();
 
-    // 수집기가 남긴 재스캔 요청(scan_requests) 개수를 버튼에 표시하고 건수를 돌려준다
-    private long UpdateScanRequestBadge()
+    // 스캔 버튼 상태 (재스캔 요청 건수는 사용자에게 노출하지 않는다)
+    private void UpdateScanRequestBadge()
     {
-        if (_scanning) return 0;
-        long n = 0;
-        try
-        {
-            using var conn = OpenDb();
-            conn.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT count(*) FROM scan_requests";
-            n = Convert.ToInt64(cmd.ExecuteScalar() ?? 0);
-        }
-        catch
-        {
-        }
-        BtnScan.Content = n > 0 ? LF("ScanNowCount", n) : L("ScanNow");
-        BtnScan.ToolTip = n > 0 ? LF("ScanTooltipPending", n) : L("ScanTooltipRun");
-        return n;
+        if (_scanning) return;
+        BtnScan.Content = L("ScanNow");
+        BtnScan.ToolTip = L("ScanTooltipRun");
     }
 
     private long MaxScanRequestId()

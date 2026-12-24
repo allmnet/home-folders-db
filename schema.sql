@@ -183,6 +183,27 @@ CREATE TABLE IF NOT EXISTS program_file_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_program_file_usage_file ON program_file_usage(file_id);
 
+-- 오래된 파일 스냅샷: Query 시점에 계산한 결과를 저장해 둔다 (files 인벤토리 위에서 계산)
+CREATE TABLE IF NOT EXISTS old_file_snapshots (
+    id             INTEGER PRIMARY KEY,
+    created_at     TEXT NOT NULL,
+    criteria_days  INTEGER NOT NULL,
+    criteria_min_mb INTEGER NOT NULL DEFAULT 0,
+    total_count    INTEGER NOT NULL,
+    total_bytes    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS old_file_snapshot_items (
+    snapshot_id      INTEGER NOT NULL REFERENCES old_file_snapshots(id) ON DELETE CASCADE,
+    file_id          INTEGER,
+    path             TEXT NOT NULL,
+    size_bytes       INTEGER NOT NULL DEFAULT 0,
+    mtime            TEXT,
+    last_activity_at TEXT,
+    has_observation  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (snapshot_id, file_id)
+);
+CREATE INDEX IF NOT EXISTS idx_old_snap_items_snapshot ON old_file_snapshot_items(snapshot_id);
+
 -- 스캔 시 계산한 삭제 후보 판정 캐시 (UI/CLI가 같은 결과를 조회하도록)
 CREATE TABLE IF NOT EXISTS folder_flags (
     folder_id   INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,

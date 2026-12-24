@@ -660,9 +660,10 @@ Json q_files(Sqlite &db, long long folder_id, const std::string &path, int limit
     }
 }
 
-// 일정 기간 이상 접근 흔적이 없는 파일 (track_files=1 스캔 결과)
+// 일정 기간 이상 접근 흔적이 없는 파일 (파일 인벤토리 위에서 쿼리 시점에 계산)
 // 마지막 활동 = 프로그램 사용 기록 중 가장 최근 시각, 기록이 없으면 파일 수정 시각.
-Json q_stale_files(Sqlite &db, int days, double min_mb, int limit) {
+// save_snapshot=true 면 계산 결과를 old_file_snapshots 로 저장해 둔다.
+Json q_stale_files(Sqlite &db, int days, double min_mb, int limit, bool save_snapshot = false) {
     if (days <= 0) days = 90;
     try {
         std::string sql =
@@ -684,7 +685,35 @@ Json q_stale_files(Sqlite &db, int days, double min_mb, int limit) {
         if (min_mb > 0) st.i64(2, (long long)(min_mb * 1024 * 1024));
         std::vector<Json> out;
         while (st.step()) out.push_back(row_json(db, st));
-        return Json(out);
+        if (!save_snapshot) return Json(out);
+        long long total_bytes = 0;
+        for (auto &r : out) total_bytes += r.get_int("size_bytes");
+        long long snap_id = 0;
+        {
+            Stmt ins(db, "INSERT INTO old_file_snapshots(created_at,criteria_days,criteria_min_mb,total_count,total_bytes)"
+                         " VALUES(?,?,?,?,?)");
+            ins.text(1, now_iso()).i64(2, days).i64(3, (long long)min_mb).i64(4, (long long)out.size()).i64(5, total_bytes);
+            if (!ins.done())
+                logf("[stale-files] snapshot insert failed: %s", db.error().c_str());
+            snap_id = ins.last_id();
+        }
+        if (snap_id > 0) {
+            Stmt item(db, "INSERT INTO old_file_snapshot_items(snapshot_id,file_id,path,size_bytes,mtime,last_activity_at,has_observation)"
+                          " VALUES(?,?,?,?,?,?,?)");
+            for (auto &r : out) {
+                item.reset();
+                item.i64(1, snap_id).i64(2, r.get_int("file_id")).text(3, r.get_str("path"))
+                    .i64(4, r.get_int("size_bytes")).text(5, r.get_str("mtime"))
+                    .text(6, r.get_str("last_activity_at")).i64(7, r.get_int("has_observation"));
+                item.done();
+            }
+        }
+        Json::Object wrap;
+        wrap["snapshot_id"] = Json(snap_id);
+        wrap["count"] = Json((long long)out.size());
+        wrap["total_bytes"] = Json(total_bytes);
+        wrap["items"] = Json(out);
+        return Json(wrap);
     } catch (const std::exception &e) {
         Json::Object o;
         o["error"] = Json(std::string("files table not available (run scan with track_files=1): ") + e.what());
@@ -752,8 +781,8 @@ Json query_tool(Sqlite &db, const std::string &name, const Json &args) {
             e["error"] = Json("folder_id and note are required");
             return Json(e);
         }
-        Stmt st(db, "INSERT INTO folder_notes(folder_id,note,source,created_at) VALUES(?,?,?,datetime('now','localtime'))");
-        st.i64(1, fid).text(2, note).text(3, args.get_str("source", "ai"));
+        Stmt st(db, "INSERT INTO folder_notes(folder_id,note,source,created_at) VALUES(?,?,?,?)");
+        st.i64(1, fid).text(2, note).text(3, args.get_str("source", "ai")).text(4, now_iso());
         st.done();
         Json::Object o;
         o["ok"] = Json(true);
@@ -792,7 +821,7 @@ int cmd_query(int argc, wchar_t **argv) {
                       L"  unknown [--limit N] [--min-mb N] | stale [--limit N] | program <name>\n"
                       L"  search <query> | orphans [--min-mb N] | removed | history <text> | usage [--sort last|hits|first]\n"
                       L"  files [--id N | path] [--limit N] [--recursive]   (track_files=1 스캔 결과)\n"
-                      L"  stale-files [--days N] [--min-mb N] [--limit N]      (N일 이상 접근 없는 파일)\n");
+                      L"  stale-files [--days N] [--min-mb N] [--limit N] [--save]  (N일 이상 접근 없는 파일, --save 시 스냅샷 저장)\n");
         return 2;
     }
     std::wstring db_path = env_w(L"LOCALAPPDATA") + L"\\home-folders-db\\home_folders.db";
@@ -834,7 +863,8 @@ int cmd_query(int argc, wchar_t **argv) {
     }
 
     Sqlite db;
-    if (!db.open(db_path, true)) {
+    bool read_only = !(sub == L"stale-files" && has_opt(L"--save"));
+    if (!db.open(db_path, read_only)) {
         logf("cannot open database: %s", utf8_from_w(db_path).c_str());
         return 2;
     }
@@ -878,7 +908,7 @@ int cmd_query(int argc, wchar_t **argv) {
         } else if (sub == L"stale-files") {
             result = q_stale_files(db, (int)_wtoi(find_opt(L"--days", L"90").c_str()),
                                    _wtof(find_opt(L"--min-mb", L"0").c_str()),
-                                   (int)_wtoi(find_opt(L"--limit", L"100").c_str()));
+                                   (int)_wtoi(find_opt(L"--limit", L"100").c_str()), has_opt(L"--save"));
         } else {
             logf("unknown query command");
             return 2;

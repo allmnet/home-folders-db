@@ -193,6 +193,7 @@ log=%LOCALAPPDATA%\home-folders-db\home-usage.log
 usage_detail=0
 subtree_enabled=1
 track_files=0
+track_all_files=0
 subdir_min_mb=10
 dot_subdir_min_mb=1
 ui_language=en

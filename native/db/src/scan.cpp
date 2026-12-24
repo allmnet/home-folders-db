@@ -521,6 +521,7 @@ struct ScanOptions {
     // 하위 폴더 트리 추적(기본: %LOCALAPPDATA%\copilot 아래 모든 디렉터리)
     bool subtree_enabled = true;
     bool track_files = false; // opt-in: subtree 아래 개별 파일 행/사용 기록 저장
+    bool track_all_files = false; // opt-in: Home 전체 파일 인벤토리를 files 에 저장 (수집기 파일 사용 기록도 전체로)
     // Home 프로젝트 하위 재생성 디렉터리 / dot 폴더 하위 디렉터리 행을 만들 최소 크기(MB). 0 = 크기 무관 전부 추적
     long long subdir_min_mb = 10;
     long long dot_subdir_min_mb = 1;
@@ -570,6 +571,7 @@ bool read_ini(const std::wstring &path, ScanOptions &opt) {
         else if (key == L"local_mappings") opt.local_mappings = expand_env(val);
         else if (key == L"subtree_enabled") opt.subtree_enabled = (val == L"1" || lower_w(val) == L"true");
         else if (key == L"track_files") opt.track_files = (val == L"1" || lower_w(val) == L"true");
+        else if (key == L"track_all_files") opt.track_all_files = (val == L"1" || lower_w(val) == L"true");
         else if (key == L"subdir_min_mb") opt.subdir_min_mb = (std::max)(0LL, std::wcstoll(val.c_str(), nullptr, 10));
         else if (key == L"dot_subdir_min_mb") opt.dot_subdir_min_mb = (std::max)(0LL, std::wcstoll(val.c_str(), nullptr, 10));
         else if (key == L"subtree") opt.subtrees.push_back(expand_env(val));
@@ -855,6 +857,90 @@ void scan_subtrees(Sqlite &db, const ScanOptions &opt, const std::string &ts, lo
          opt.track_files ? "on" : "off");
 }
 
+// 전체 파일 인벤토리(opt-in, track_all_files=1): 스캔 루트 아래 모든 파일을 files 행으로 저장한다.
+// 폴더 귀속은 DB 에 있는 가장 깊은 추적 폴더를 쓴다. 민감 dot 루트(.ssh 등) 아래는 내려가지 않는다.
+// 오래된 파일 목록은 이 인벤토리 위에서 쿼리 시점에 계산한다 (별도 스냅샷 불필요).
+void scan_all_files(Sqlite &db, const ScanOptions &opt, const std::string &ts, long long run_id) {
+    std::map<std::wstring, long long> folder_by_path;
+    {
+        Stmt q(db, "SELECT id, path FROM folders WHERE is_present=1");
+        while (q.step()) folder_by_path[lower_w(w_from_utf8(q.col_text(1)))] = q.col_i64(0);
+    }
+    if (folder_by_path.empty()) return;
+
+    wchar_t dbfull[MAX_PATH * 2];
+    std::wstring db_low;
+    if (GetFullPathNameW(opt.db_path.c_str(), MAX_PATH * 2, dbfull, nullptr))
+        db_low = lower_w(dbfull);
+
+    std::vector<std::wstring> roots;
+    if (!opt.no_home) roots.push_back(home_dir());
+    roots.push_back(env_w(L"LOCALAPPDATA"));
+    roots.push_back(env_w(L"APPDATA"));
+    roots.push_back(home_dir() + L"\\AppData\\LocalLow");
+
+    bool tx = db.run("BEGIN IMMEDIATE;");
+    Stmt ins(db,
+             "INSERT INTO files(folder_id,path,name,size_bytes,mtime,is_present,first_seen_at,last_seen_at,scan_run_id)"
+             " VALUES(?,?,?,?,?,1,?,?,?) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id,"
+             " name=excluded.name,size_bytes=excluded.size_bytes,mtime=excluded.mtime,is_present=1,"
+             " last_seen_at=excluded.last_seen_at,scan_run_id=excluded.scan_run_id");
+    long long written = 0, skipped = 0;
+    std::wstring home_root = opt.no_home ? L"" : home_dir();
+    for (auto &root : roots) {
+        if (root.empty()) continue;
+        std::vector<std::wstring> stack{root};
+        while (!stack.empty()) {
+            std::wstring dir = stack.back();
+            stack.pop_back();
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            do {
+                if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+                std::wstring full = dir + L"\\" + fd.cFileName;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    if (fd.dwFileAttributes & REPARSE) continue;
+                    if (DOT_SKIP_ROOTS.count(lower_w(fd.cFileName))) continue;
+                    // Home 루트 워크는 AppData 를 건너뛴다 (별도 루트로 이미 걷는다 - 이중 워크 방지)
+                    if (!home_root.empty() && lower_w(dir) == lower_w(home_root) &&
+                        HOME_SKIP.count(lower_w(fd.cFileName))) continue;
+                    stack.push_back(full);
+                    continue;
+                }
+                if (fd.dwFileAttributes & REPARSE) continue;
+                std::wstring full_low = lower_w(full);
+                if (!db_low.empty() && full_low.rfind(db_low, 0) == 0) { skipped++; continue; }
+                // 가장 가까운 추적 폴더로 귀속
+                long long fid = 0;
+                std::wstring p = dir;
+                while (!p.empty()) {
+                    auto it = folder_by_path.find(lower_w(p));
+                    if (it != folder_by_path.end()) { fid = it->second; break; }
+                    size_t slash = p.find_last_of(L'\\');
+                    if (slash == std::wstring::npos) break;
+                    p.resize(slash);
+                }
+                if (fid <= 0) { skipped++; continue; }
+                long long sz = ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                ins.reset();
+                ins.i64(1, fid).text(2, utf8_from_w(full)).text(3, utf8_from_w(fd.cFileName)).i64(4, sz)
+                   .text(5, filetime_to_local_iso(fd.ftLastWriteTime)).text(6, ts).text(7, ts).i64(8, run_id);
+                if (ins.done()) written++;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    // 이번 인벤토리에서 보지 못한 파일은 사라진 것으로 표시한다 (전체 스캔이므로 전역 판정)
+    {
+        Stmt up(db, "UPDATE files SET is_present=0 WHERE is_present=1 AND (scan_run_id IS NULL OR scan_run_id<>?)");
+        up.i64(1, run_id);
+        up.done();
+    }
+    if (tx) db.run("COMMIT;");
+    logf("[all-files] files=%lld skipped=%lld", written, skipped);
+}
+
 } // namespace
 
 // 사용 기록에서 제외할 잡음 프로세스: 자기 도구, 보안/인덱서, 시스템 작업, 이름 미확인 pid.
@@ -961,6 +1047,8 @@ int cmd_scan(int argc, wchar_t **argv) {
         else if (a == L"--no-subtree") opt.subtree_enabled = false;
         else if (a == L"--track-files") opt.track_files = true;
         else if (a == L"--no-track-files") opt.track_files = false;
+        else if (a == L"--track-all-files") opt.track_all_files = true;
+        else if (a == L"--no-track-all-files") opt.track_all_files = false;
         else if (a == L"--subtree") opt.subtrees.push_back(next());
         else if (a == L"--subdir-min-mb") opt.subdir_min_mb = (std::max)(0LL, std::wcstoll(next().c_str(), nullptr, 10));
         else if (a == L"--dot-subdir-min-mb") opt.dot_subdir_min_mb = (std::max)(0LL, std::wcstoll(next().c_str(), nullptr, 10));
@@ -969,7 +1057,7 @@ int cmd_scan(int argc, wchar_t **argv) {
         else if (a == L"--config") ++i;
         else if (a == L"--help" || a == L"-h") {
             std::wprintf(L"home-db scan [--db db] [--no-home] [--quick] [--known-only] [--usage-detail] "
-                         L"[--no-probe] [--no-subtree] [--subtree dir] [--track-files] [--no-track-files] "
+                         L"[--no-probe] [--no-subtree] [--subtree dir] [--track-files] [--no-track-files] [--track-all-files] "
                          L"[--mappings json] [--local-mappings json] [--config ini]\n");
             return 0;
         }
@@ -1418,6 +1506,7 @@ int cmd_scan(int argc, wchar_t **argv) {
 
     // 지정 subtree(기본 AppData\Local\copilot) 아래 모든 하위 폴더를 별도 행으로 추적
     scan_subtrees(db, opt, ts, run_id, seen_paths);
+    if (opt.track_all_files) scan_all_files(db, opt, ts, run_id);
 
     // 사라진 폴더 표시
     {
@@ -1486,6 +1575,7 @@ int cmd_scan(int argc, wchar_t **argv) {
         db.run("UPDATE files SET scan_run_id=NULL WHERE scan_run_id IS NOT NULL"
                " AND scan_run_id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
         db.run("DELETE FROM scan_runs WHERE id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 30)");
+        db.run("DELETE FROM old_file_snapshots WHERE id NOT IN (SELECT id FROM old_file_snapshots ORDER BY id DESC LIMIT 10)");
         // 잡음 프로그램(자기 도구·보안/인덱서·시스템 작업·이름 미확인 pid)의 과거 사용 기록 제거:
         // "마지막 사용"을 오염시킨다
         std::string noise = noise_program_sql_list();

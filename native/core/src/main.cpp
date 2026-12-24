@@ -336,6 +336,7 @@ struct Options {
     // subtree(기본 %LOCALAPPDATA%\copilot) 아래 폴더 트리 추적 + opt-in 파일별 추적
     bool subtree_enabled = true;
     bool track_files = false;
+    bool track_all_files = false; // Home 전체에서 접근한 파일의 사용 기록까지 남긴다
     std::vector<std::wstring> subtrees; // 정규화(소문자) 경로
     std::wstring log_path;
     int runtime_sec = 0;          // 0 = 계속 실행
@@ -371,6 +372,7 @@ struct IniConfig {
     int usage_detail = -1; // -1 = 미지정
     int subtree_enabled = -1;
     int track_files = -1;
+    int track_all_files = -1;
     std::vector<std::wstring> subtrees;
     std::vector<std::wstring> excludes;
 };
@@ -401,6 +403,7 @@ static IniConfig load_ini(const std::wstring &path) {
         else if (key == L"usage_detail") cfg.usage_detail = (val == L"1" || lower_w(val) == L"true") ? 1 : 0;
         else if (key == L"subtree_enabled") cfg.subtree_enabled = (val == L"1" || lower_w(val) == L"true") ? 1 : 0;
         else if (key == L"track_files") cfg.track_files = (val == L"1" || lower_w(val) == L"true") ? 1 : 0;
+    else if (key == L"track_all_files") cfg.track_all_files = (val == L"1" || lower_w(val) == L"true") ? 1 : 0;
         else if (key == L"subtree") cfg.subtrees.push_back(normalize_path_key(val));
         else if (key == L"exclude") cfg.excludes.push_back(normalize_path_key(val));
     }
@@ -447,6 +450,7 @@ public:
                 " CREATE INDEX IF NOT EXISTS idx_program_file_usage_file ON program_file_usage(file_id);"))
             return false;
         file_tracking_ = opt_.track_files && opt_.subtree_enabled && !opt_.subtrees.empty();
+        all_files_ = opt_.track_all_files;
         subtree_roots_low_ = opt_.subtrees;
         reload_folders();
         return true;
@@ -537,7 +541,7 @@ public:
             if (!f) continue;
             long long pid = ensure_program(exe, ts);
             if (pid > 0 && record_usage(pid, f->id, ts)) ++recorded;
-            if (pid > 0 && in_tracked_subtree(low)) {
+            if (pid > 0 && (all_files_ || in_tracked_subtree(low))) {
                 long long file_id = ensure_file(file, f->id, ts);
                 if (file_id > 0 && record_file_usage(pid, file_id, ts)) ++files_recorded;
             }
@@ -622,9 +626,9 @@ public:
         size_t recorded = 0, files_recorded = 0;
         for (auto &[folder_id, programs] : folder_programs) {
             std::vector<long long> file_ids;
-            if (file_tracking_) {
+            if (file_tracking_ || all_files_) {
                 for (auto &path : folder_files[folder_id]) {
-                    if (!in_tracked_subtree(lower_w(path))) continue;
+                    if (!all_files_ && !in_tracked_subtree(lower_w(path))) continue;
                     long long file_id = ensure_file(path, folder_id, ts);
                     if (file_id > 0) file_ids.push_back(file_id);
                 }
@@ -795,6 +799,7 @@ private:
     std::unordered_map<std::string, long long> program_ids_;
     std::unordered_map<std::string, sqlite3_stmt *> stmt_cache_;
     bool file_tracking_ = false;
+    bool all_files_ = false;
     std::vector<std::wstring> subtree_roots_low_;
     std::unordered_map<std::wstring, long long> file_ids_;
     std::unordered_map<long long, CacheEntry> attrib_cache_;
@@ -1460,6 +1465,7 @@ static int collector_main(int argc, wchar_t **argv) {
     if (cfg.usage_detail == 1) opt.usage_detail = true;
     if (cfg.subtree_enabled >= 0) opt.subtree_enabled = cfg.subtree_enabled == 1;
     if (cfg.track_files >= 0) opt.track_files = cfg.track_files == 1;
+    if (cfg.track_all_files >= 0) opt.track_all_files = cfg.track_all_files == 1;
     opt.subtrees = cfg.subtrees;
     std::vector<std::wstring> excludes = cfg.excludes;
 
@@ -1474,6 +1480,8 @@ static int collector_main(int argc, wchar_t **argv) {
         else if (a == L"--no-subtree") opt.subtree_enabled = false;
         else if (a == L"--track-files") opt.track_files = true;
         else if (a == L"--no-track-files") opt.track_files = false;
+        else if (a == L"--track-all-files") opt.track_all_files = true;
+        else if (a == L"--no-track-all-files") opt.track_all_files = false;
         else if (a == L"--subtree") opt.subtrees.push_back(normalize_path_key(next()));
         else if (a == L"--exclude") excludes.push_back(normalize_path_key(next()));
         else if (a == L"--hide") opt.hide_console = true;
@@ -1539,9 +1547,9 @@ static int collector_main(int argc, wchar_t **argv) {
             if (pos != std::wstring::npos) opt.db_path = dir.substr(0, pos + 1) + opt.db_path;
         }
     }
-    logf("collector_main: opening db %ls (usage_detail=%d subtree_enabled=%d subtrees=%zu track_files=%d)",
+    logf("collector_main: opening db %ls (usage_detail=%d subtree_enabled=%d subtrees=%zu track_files=%d track_all_files=%d)",
          opt.db_path.c_str(), opt.usage_detail ? 1 : 0, opt.subtree_enabled ? 1 : 0, opt.subtrees.size(),
-         opt.track_files ? 1 : 0);
+         opt.track_files ? 1 : 0, opt.track_all_files ? 1 : 0);
     Sqlite db;
     if (!db.open(opt.db_path)) {
         logf("cannot open database");

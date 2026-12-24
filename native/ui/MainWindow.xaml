@@ -84,6 +84,9 @@
                     <CheckBox x:Name="CbTrackFiles" Content="{local:Loc TrackFilesOptIn}" VerticalAlignment="Center"/>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <CheckBox x:Name="CbTrackAllFiles" Content="{local:Loc TrackAllFiles}" VerticalAlignment="Center"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <TextBlock Text="{local:Loc Language}" VerticalAlignment="Center" Margin="0,0,8,0"/>
                     <ComboBox x:Name="CbLanguage" Width="150" SelectionChanged="CbLanguage_SelectionChanged">
                         <ComboBoxItem Tag="en" Content="English"/>

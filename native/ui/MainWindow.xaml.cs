@@ -475,6 +475,7 @@ public partial class MainWindow : Window
         CbUsageDetail.IsChecked = cfg.UsageDetail;
         CbSubtree.IsChecked = cfg.SubtreeEnabled;
         CbTrackFiles.IsChecked = cfg.TrackFiles;
+        CbTrackAllFiles.IsChecked = cfg.TrackAllFiles;
         _settingLanguage = true;
         for (int i = 0; i < CbLanguage.Items.Count; i++)
         {
@@ -530,6 +531,7 @@ public partial class MainWindow : Window
             cfg.UsageDetail = CbUsageDetail.IsChecked == true;
             cfg.SubtreeEnabled = CbSubtree.IsChecked == true;
             cfg.TrackFiles = CbTrackFiles.IsChecked == true;
+            cfg.TrackAllFiles = CbTrackAllFiles.IsChecked == true;
             if ((CbLanguage.SelectedItem as ComboBoxItem)?.Tag is string langTag)
                 cfg.UiLanguage = LanguageManager.Normalize(langTag);
             cfg.Excludes.Clear();

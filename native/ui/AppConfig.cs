@@ -22,6 +22,8 @@ public class AppConfig
     // 하위 폴더 트리 추적(기본 %LOCALAPPDATA%\copilot 아래 모든 폴더) + opt-in 개별 파일 추적
     public bool SubtreeEnabled { get; set; } = true;
     public bool TrackFiles { get; set; }
+    // Home 전체 파일 인벤토리 + 접근한 파일의 사용 기록
+    public bool TrackAllFiles { get; set; }
     // Home 프로젝트 하위 재생성 디렉터리 / dot 폴더 하위 디렉터리 행 최소 크기(MB). 0 = 크기 무관 전부 추적
     public long SubdirMinMb { get; set; } = 10;
     public long DotSubdirMinMb { get; set; } = 1;
@@ -64,6 +66,7 @@ public class AppConfig
                 case "usage_detail": cfg.UsageDetail = val is "1" or "true" or "True"; break;
                 case "subtree_enabled": cfg.SubtreeEnabled = val is "1" or "true" or "True"; break;
                 case "track_files": cfg.TrackFiles = val is "1" or "true" or "True"; break;
+                case "track_all_files": cfg.TrackAllFiles = val is "1" or "true" or "True"; break;
                 case "subdir_min_mb": if (long.TryParse(val, out long smin)) cfg.SubdirMinMb = Math.Max(0, smin); break;
                 case "dot_subdir_min_mb": if (long.TryParse(val, out long dmin)) cfg.DotSubdirMinMb = Math.Max(0, dmin); break;
                 case "ui_language": cfg.UiLanguage = LanguageManager.Normalize(val); break;
@@ -90,6 +93,7 @@ public class AppConfig
         lines.Add($"usage_detail={(UsageDetail ? 1 : 0)}");
         lines.Add($"subtree_enabled={(SubtreeEnabled ? 1 : 0)}");
         lines.Add($"track_files={(TrackFiles ? 1 : 0)}");
+        lines.Add($"track_all_files={(TrackAllFiles ? 1 : 0)}");
         lines.Add($"subdir_min_mb={SubdirMinMb}");
         lines.Add($"dot_subdir_min_mb={DotSubdirMinMb}");
         lines.Add($"ui_language={UiLanguage}");
@@ -167,7 +171,7 @@ public static class Cli
         if (args.Length == 0) return false;
         string cmd = args[0].ToLowerInvariant();
         if (cmd is not ("--print-config" or "--set-ui-autostart" or "--set-service" or "--add-exclude" or "--remove-exclude"
-                       or "--set-usage-detail" or "--set-track-files" or "--set-ui-language" or "--set-subtree" or "--set-db" or "--mcp" or "--service-status"))
+                       or "--set-usage-detail" or "--set-track-files" or "--set-track-all-files" or "--set-ui-language" or "--set-subtree" or "--set-db" or "--mcp" or "--service-status"))
             return false;
         if (!AttachConsole(unchecked((uint)-1))) AllocConsole();
         for (int i = 0; i + 1 < args.Length; i++)
@@ -181,6 +185,7 @@ public static class Cli
                 Console.WriteLine($"usage_detail={(cfg.UsageDetail ? 1 : 0)}");
                 Console.WriteLine($"subtree_enabled={(cfg.SubtreeEnabled ? 1 : 0)}");
                 Console.WriteLine($"track_files={(cfg.TrackFiles ? 1 : 0)}");
+                Console.WriteLine($"track_all_files={(cfg.TrackAllFiles ? 1 : 0)}");
                 Console.WriteLine($"subdir_min_mb={cfg.SubdirMinMb}");
                 Console.WriteLine($"dot_subdir_min_mb={cfg.DotSubdirMinMb}");
                 Console.WriteLine($"ui_language={cfg.UiLanguage}");
@@ -239,6 +244,11 @@ public static class Cli
                 cfg.TrackFiles = args[1] is "1" or "on" or "true";
                 cfg.Save();
                 Console.WriteLine($"track_files={(cfg.TrackFiles ? 1 : 0)}");
+                break;
+            case "--set-track-all-files":
+                cfg.TrackAllFiles = args[1] is "1" or "on" or "true";
+                cfg.Save();
+                Console.WriteLine($"track_all_files={(cfg.TrackAllFiles ? 1 : 0)}");
                 break;
             case "--set-ui-language":
                 cfg.UiLanguage = LanguageManager.Normalize(args[1]);

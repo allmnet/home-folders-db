@@ -12,7 +12,7 @@
 
         <StackPanel Orientation="Horizontal" Grid.Row="0" Margin="0,0,0,8">
             <TextBlock Text="{local:Loc Period}" VerticalAlignment="Center"/>
-            <TextBox x:Name="TbDays" Text="90" Width="52" Margin="6,0,4,0" VerticalContentAlignment="Center"/>
+            <TextBox x:Name="TbDays" Text="30" Width="52" Margin="6,0,4,0" VerticalContentAlignment="Center"/>
             <TextBlock Text="{local:Loc DaysNoAccess}" VerticalAlignment="Center"/>
             <TextBlock Text="{local:Loc MinSize}" VerticalAlignment="Center" Margin="16,0,0,0"/>
             <TextBox x:Name="TbMinMb" Text="0" Width="52" Margin="6,0,4,0" VerticalContentAlignment="Center"/>

@@ -82,7 +82,20 @@ public partial class StaleFilesWindow : Window
                 });
             }
             Grid.ItemsSource = items;
-            TbInfo.Text = LanguageManager.Format("InfoCountSize", items.Count, FolderItem.Human(items.Sum(i => i.SizeBytes)));
+            long total = items.Count;
+            using (var cmdCount = conn.CreateCommand())
+            {
+                cmdCount.CommandText = """
+                    SELECT count(*) FROM files fi
+                    WHERE fi.is_present=1
+                      AND julianday(COALESCE((SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id), fi.mtime)) < julianday('now', $days)
+                      AND fi.size_bytes >= $min
+                    """;
+                cmdCount.Parameters.AddWithValue("$days", $"-{days} days");
+                cmdCount.Parameters.AddWithValue("$min", minBytes);
+                total = Convert.ToInt64(cmdCount.ExecuteScalar() ?? items.Count);
+            }
+            TbInfo.Text = LanguageManager.Format("InfoShownTotal", items.Count, total, FolderItem.Human(items.Sum(i => i.SizeBytes)));
         }
         catch (Exception ex)
         {

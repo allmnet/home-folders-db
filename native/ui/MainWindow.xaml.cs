@@ -804,6 +804,7 @@ public partial class MainWindow : Window
             ? LF("FilterMatchTree", matched.Count, rows.Count)
             : LF("ShowingCount", matched.Count);
         TbStatus.Text = LF("StatusLine", shownNote, _all.Count, FolderItem.Human(shownBytes), FolderItem.Human(_totalDedupBytes), observed);
+        UpdateExpandToggleButton();
     }
 
     private void Filter_Changed(object sender, RoutedEventArgs e) => ApplyFilters();
@@ -839,31 +840,65 @@ public partial class MainWindow : Window
         ApplyFilters();
     }
 
-    private void ExpandAll_Click(object sender, RoutedEventArgs e)
+    private void ExpandToggle_Click(object sender, RoutedEventArgs e)
     {
+        bool allExpanded = _all.Any(i => i.HasChildren) && _all.Where(i => i.HasChildren).All(i => i.IsExpanded);
         foreach (var it in _all)
         {
-            _expandState[it.Path] = true;
-            it.IsExpanded = true;
+            _expandState[it.Path] = !allExpanded;
+            it.IsExpanded = !allExpanded;
         }
         ApplyFilters();
     }
 
-    private void CollapseAll_Click(object sender, RoutedEventArgs e)
+    // 모두 펼침 상태면 "모두 접기", 아니면 "모두 펼치기"로 버튼 문구를 맞춘다
+    private void UpdateExpandToggleButton()
     {
-        foreach (var it in _all)
-        {
-            _expandState[it.Path] = false;
-            it.IsExpanded = false;
-        }
-        ApplyFilters();
+        if (BtnExpandToggle == null) return;
+        bool allExpanded = _all.Any(i => i.HasChildren) && _all.Where(i => i.HasChildren).All(i => i.IsExpanded);
+        BtnExpandToggle.Content = allExpanded ? L("CollapseAll") : L("ExpandAll");
     }
 
-    private void Refresh_Click(object sender, RoutedEventArgs e)
+    // 대기 중인 재스캔 요청을 초기화한다 (목록도 다시 불러온다)
+    private void ResetRequests_Click(object sender, RoutedEventArgs e)
     {
         var cfg = AppConfig.Load();
         _dbPath = File.Exists(cfg.DbPath) ? cfg.DbPath : FindDb();
+        long pending = 0;
+        try
+        {
+            using var conn = OpenDb();
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT count(*) FROM scan_requests";
+            pending = Convert.ToInt64(cmd.ExecuteScalar() ?? 0);
+        }
+        catch
+        {
+        }
+        if (pending > 0)
+        {
+            var ok = System.Windows.MessageBox.Show(
+                LF("ResetConfirm", pending), L("ConfirmTitle"),
+                MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (ok == MessageBoxResult.Yes)
+            {
+                try
+                {
+                    using var conn = OpenDb();
+                    conn.Open();
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "DELETE FROM scan_requests";
+                    cmd.ExecuteNonQuery();
+                }
+                catch
+                {
+                }
+            }
+        }
         LoadData();
+        UpdateScanRequestBadge();
+        TbStatus.Text = pending > 0 ? LF("ResetDone", pending) : L("NoPendingRequests");
     }
 
     // 오래된 파일 목록 창 (개별 파일 추적 결과에서 N일 이상 접근 없는 파일)
@@ -1225,7 +1260,7 @@ public partial class MainWindow : Window
     private const ushort FOF_SILENT = 0x4;
     private const ushort FOF_NOERRORUI = 0x400;
 
-    private static void Recycle(string path, bool isDir)
+    internal static void Recycle(string path, bool isDir)
     {
         var op = new SHFILEOPSTRUCT
         {

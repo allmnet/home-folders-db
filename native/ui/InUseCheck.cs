@@ -43,6 +43,16 @@ public static class InUseCheck
         return users.Count > 0 ? LanguageManager.Format("FileInUseFmt", string.Join(", ", users.Take(5))) : null;
     }
 
+    // 개별 파일이 지금 사용 중인지 (실행 중인 exe 자체이거나, 선택한 파일들을 열어 둔 프로세스가 있는지)
+    public static string? LiveBusyFile(string filePath, List<(int Pid, string Exe)> exes, List<string> batch)
+    {
+        foreach (var (pid, exe) in exes)
+            if (string.Equals(exe, filePath, StringComparison.OrdinalIgnoreCase))
+                return LanguageManager.Format("RunningExeFmt", Path.GetFileName(exe), pid);
+        var users = RmUsers(batch);
+        return users.Count > 0 ? LanguageManager.Format("FileInUseFmt", string.Join(", ", users.Take(5))) : null;
+    }
+
     private static bool IsUnder(string path, string root) =>
         path.Equals(root, StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase);

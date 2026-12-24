@@ -64,6 +64,10 @@ public sealed class LanguageManager : INotifyPropertyChanged
     private static readonly Dictionary<string, string> En = new()
     {
         ["Refresh"] = "Refresh",
+        ["ResetRequests"] = "Reset requests",
+        ["ResetConfirm"] = "Clear {0} pending rescan request(s) without scanning? The collector will request again if needed.",
+        ["ResetDone"] = "Cleared {0} pending rescan request(s)",
+        ["NoPendingRequests"] = "No pending rescan requests",
         ["CollapseAll"] = "Collapse all",
         ["ExpandAll"] = "Expand all",
         ["StaleFiles"] = "Old files",
@@ -244,6 +248,10 @@ public sealed class LanguageManager : INotifyPropertyChanged
     private static readonly Dictionary<string, string> Ko = new()
     {
         ["Refresh"] = "새로고침",
+        ["ResetRequests"] = "요청 초기화",
+        ["ResetConfirm"] = "스캔하지 않고 대기 중인 재스캔 요청 {0}건을 지울까요? 필요하면 수집기가 다시 요청합니다.",
+        ["ResetDone"] = "대기 요청 {0}건을 초기화했습니다",
+        ["NoPendingRequests"] = "대기 중인 재스캔 요청이 없습니다",
         ["CollapseAll"] = "모두 접기",
         ["ExpandAll"] = "모두 펼치기",
         ["StaleFiles"] = "오래된 파일",
@@ -424,6 +432,10 @@ public sealed class LanguageManager : INotifyPropertyChanged
     private static readonly Dictionary<string, string> Ja = new()
     {
         ["Refresh"] = "更新",
+        ["ResetRequests"] = "要求をリセット",
+        ["ResetConfirm"] = "スキャンせずに保留中の再スキャン要求 {0}件をクリアしますか？必要に応じてコレクターが再度要求します。",
+        ["ResetDone"] = "保留中の要求 {0}件をクリアしました",
+        ["NoPendingRequests"] = "保留中の再スキャン要求はありません",
         ["CollapseAll"] = "すべて折りたたむ",
         ["ExpandAll"] = "すべて展開",
         ["StaleFiles"] = "古いファイル",
@@ -604,6 +616,10 @@ public sealed class LanguageManager : INotifyPropertyChanged
     private static readonly Dictionary<string, string> ZhHans = new()
     {
         ["Refresh"] = "刷新",
+        ["ResetRequests"] = "重置请求",
+        ["ResetConfirm"] = "不扫描而清除 {0} 条待处理的重扫请求吗？如有需要，收集器会再次请求。",
+        ["ResetDone"] = "已清除 {0} 条待处理请求",
+        ["NoPendingRequests"] = "没有待处理的重扫请求",
         ["CollapseAll"] = "全部折叠",
         ["ExpandAll"] = "全部展开",
         ["StaleFiles"] = "旧文件",
@@ -784,6 +800,10 @@ public sealed class LanguageManager : INotifyPropertyChanged
     private static readonly Dictionary<string, string> ZhHant = new()
     {
         ["Refresh"] = "重新整理",
+        ["ResetRequests"] = "重置要求",
+        ["ResetConfirm"] = "不掃描而清除 {0} 筆待處理的重新掃描要求嗎？如有需要，收集器會再次要求。",
+        ["ResetDone"] = "已清除 {0} 筆待處理要求",
+        ["NoPendingRequests"] = "沒有待處理的重新掃描要求",
         ["CollapseAll"] = "全部摺疊",
         ["ExpandAll"] = "全部展開",
         ["StaleFiles"] = "舊檔案",
@@ -964,6 +984,10 @@ public sealed class LanguageManager : INotifyPropertyChanged
     private static readonly Dictionary<string, string> Es = new()
     {
         ["Refresh"] = "Actualizar",
+        ["ResetRequests"] = "Restablecer solicitudes",
+        ["ResetConfirm"] = "¿Borrar {0} solicitud(es) de reanálisis pendientes sin escanear? El recopilador volverá a solicitarlas si es necesario.",
+        ["ResetDone"] = "Se borraron {0} solicitud(es) pendientes",
+        ["NoPendingRequests"] = "Sin solicitudes de reanálisis pendientes",
         ["CollapseAll"] = "Contraer todo",
         ["ExpandAll"] = "Expandir todo",
         ["StaleFiles"] = "Archivos antiguos",
@@ -1144,6 +1168,10 @@ public sealed class LanguageManager : INotifyPropertyChanged
     private static readonly Dictionary<string, string> De = new()
     {
         ["Refresh"] = "Aktualisieren",
+        ["ResetRequests"] = "Anfragen zurücksetzen",
+        ["ResetConfirm"] = "{0} ausstehende Rescan-Anfrage(n) ohne Scan löschen? Der Collector fordert bei Bedarf erneut an.",
+        ["ResetDone"] = "{0} ausstehende Anfrage(n) gelöscht",
+        ["NoPendingRequests"] = "Keine ausstehenden Rescan-Anfragen",
         ["CollapseAll"] = "Alle zuklappen",
         ["ExpandAll"] = "Alle aufklappen",
         ["StaleFiles"] = "Alte Dateien",
@@ -1324,6 +1352,10 @@ public sealed class LanguageManager : INotifyPropertyChanged
     private static readonly Dictionary<string, string> Fr = new()
     {
         ["Refresh"] = "Actualiser",
+        ["ResetRequests"] = "Réinitialiser les demandes",
+        ["ResetConfirm"] = "Effacer {0} demande(s) de rescan en attente sans analyser ? Le collecteur les redemandera si besoin.",
+        ["ResetDone"] = "{0} demande(s) en attente effacées",
+        ["NoPendingRequests"] = "Aucune demande de rescan en attente",
         ["CollapseAll"] = "Tout replier",
         ["ExpandAll"] = "Tout déplier",
         ["StaleFiles"] = "Fichiers anciens",

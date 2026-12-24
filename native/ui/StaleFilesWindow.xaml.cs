@@ -28,6 +28,8 @@ public class StaleFileItem
 public partial class StaleFilesWindow : Window
 {
     private readonly string _dbPath;
+    private long _currentSnapshotId;
+    private long _displayTotal;
 
     public StaleFilesWindow(string dbPath)
     {
@@ -64,6 +66,9 @@ public partial class StaleFilesWindow : Window
                     mtime TEXT, last_activity_at TEXT, has_observation INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (snapshot_id, file_id));
                 CREATE INDEX IF NOT EXISTS idx_old_snap_items_snapshot ON old_file_snapshot_items(snapshot_id);
+                CREATE TABLE IF NOT EXISTS recycled_items (
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL, size_bytes INTEGER,
+                    recycled_at TEXT NOT NULL, folder_id INTEGER);
                 """;
             cmd.ExecuteNonQuery();
         }
@@ -122,6 +127,8 @@ public partial class StaleFilesWindow : Window
             }
             TbDays.Text = critDays.ToString();
             TbMinMb.Text = critMinMb.ToString();
+            _currentSnapshotId = snapId;
+            _displayTotal = totalCount;
             Grid.ItemsSource = items;
             TbInfo.Text = LanguageManager.Format("InfoShownTotal", items.Count, totalCount, FolderItem.Human(items.Sum(i => i.SizeBytes))) + $" · #{snapId}";
             return true;
@@ -229,10 +236,12 @@ public partial class StaleFilesWindow : Window
                 total = Convert.ToInt64(cmdCount.ExecuteScalar() ?? items.Count);
             }
             TbInfo.Text = LanguageManager.Format("InfoShownTotal", items.Count, total, FolderItem.Human(items.Sum(i => i.SizeBytes)));
+            _displayTotal = total;
+            _currentSnapshotId = 0;
             if (recompute)
             {
                 long snapId = SaveSnapshot(conn, days, mb, total, items);
-                if (snapId > 0) TbInfo.Text += $" · #{snapId}";
+                if (snapId > 0) { TbInfo.Text += $" · #{snapId}"; _currentSnapshotId = snapId; }
             }
         }
         catch (Exception ex)
@@ -301,6 +310,120 @@ public partial class StaleFilesWindow : Window
     }
 
     private void Refresh_Click(object sender, RoutedEventArgs e) => LoadData(recompute: true);
+
+    // 선택한 파일을 휴지통으로 보낸다 (사용 중이면 제외, DB와 스냅샷에도 반영)
+    private async void DeleteSelected_Click(object sender, RoutedEventArgs e)
+    {
+        if (!BtnDeleteFiles.IsEnabled) return;
+        var selected = Grid.SelectedItems.Cast<StaleFileItem>().ToList();
+        if (selected.Count == 0)
+        {
+            TbInfo.Text = LanguageManager.Get("NoSelection");
+            return;
+        }
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        bool IsAllowed(string p) =>
+            p.Equals(home, StringComparison.OrdinalIgnoreCase) ||
+            p.StartsWith(home + "\\", StringComparison.OrdinalIgnoreCase);
+        var allowed = selected.Where(s => IsAllowed(s.Path)).ToList();
+        int outside = selected.Count - allowed.Count;
+
+        BtnDeleteFiles.IsEnabled = false;
+        TbInfo.Text = LanguageManager.Get("CheckingInUse");
+        var blocked = new List<StaleFileItem>();
+        var reasons = new List<string>();
+        var targets = new List<StaleFileItem>();
+        try
+        {
+            (blocked, reasons, targets) = await Task.Run(() =>
+            {
+                var exes = InUseCheck.RunningExes();
+                var batch = allowed.Where(s => File.Exists(s.Path)).Select(s => s.Path).Take(200).ToList();
+                var blocked = new List<StaleFileItem>();
+                var reasons = new List<string>();
+                var targets = new List<StaleFileItem>();
+                foreach (var it in allowed)
+                {
+                    string? why = InUseCheck.LiveBusyFile(it.Path, exes, batch);
+                    if (why != null)
+                    {
+                        blocked.Add(it);
+                        if (reasons.Count < 3) reasons.Add(why);
+                    }
+                    else targets.Add(it);
+                }
+                return (blocked, reasons, targets);
+            });
+        }
+        catch (Exception ex)
+        {
+            TbInfo.Text = LanguageManager.Format("InUseCheckFailed", ex.Message);
+            return;
+        }
+        finally
+        {
+            BtnDeleteFiles.IsEnabled = true;
+        }
+        if (targets.Count == 0)
+        {
+            TbInfo.Text = LanguageManager.Get("AllBusy");
+            return;
+        }
+        var ok = System.Windows.MessageBox.Show(
+            LanguageManager.Format("DeleteConfirm", targets.Count, FolderItem.Human(targets.Sum(i => i.SizeBytes))) +
+            (outside > 0 ? $" ({outside} {LanguageManager.Get("OutsideAllowedRange")})" : "") +
+            (blocked.Count > 0
+                ? LanguageManager.Format("DeleteConfirmExcluded", blocked.Count) +
+                  (reasons.Count > 0 ? "\n - " + string.Join("\n - ", reasons) : "")
+                : ""),
+            LanguageManager.Get("ConfirmTitle"), MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (ok != MessageBoxResult.Yes) return;
+
+        int done = 0;
+        var errors = new List<string>();
+        using (var conn = new SqliteConnection($"Data Source={_dbPath};Mode=ReadWrite"))
+        {
+            conn.Open();
+            foreach (var it in targets)
+            {
+                try
+                {
+                    bool existed = File.Exists(it.Path);
+                    if (existed) MainWindow.Recycle(it.Path, isDir: false);
+                    if (existed && File.Exists(it.Path))
+                    {
+                        errors.Add($"{it.Path} {LanguageManager.Get("RecycleIncomplete")}");
+                        continue;
+                    }
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = """
+                        UPDATE files SET is_present=0 WHERE id=$fid;
+                        DELETE FROM old_file_snapshot_items WHERE snapshot_id=$sid AND file_id=$fid;
+                        INSERT INTO recycled_items(path,size_bytes,recycled_at,folder_id)
+                        VALUES($path,$size,datetime('now','localtime'),NULL);
+                        """;
+                    cmd.Parameters.AddWithValue("$fid", it.FileId);
+                    cmd.Parameters.AddWithValue("$sid", _currentSnapshotId);
+                    cmd.Parameters.AddWithValue("$path", it.Path);
+                    cmd.Parameters.AddWithValue("$size", it.SizeBytes);
+                    cmd.ExecuteNonQuery();
+                    done++;
+                }
+                catch (Exception ex)
+                {
+                    errors.Add($"{it.Path}: {ex.Message}");
+                }
+            }
+        }
+        var remaining = (Grid.ItemsSource as List<StaleFileItem> ?? new List<StaleFileItem>())
+            .Where(i => !targets.Any(t => t.FileId == i.FileId && t.Path == i.Path)).ToList();
+        Grid.ItemsSource = remaining;
+        _displayTotal = Math.Max(0, _displayTotal - done);
+        TbInfo.Text = LanguageManager.Format("InfoShownTotal", remaining.Count, _displayTotal, FolderItem.Human(remaining.Sum(i => i.SizeBytes))) +
+                      (_currentSnapshotId > 0 ? $" · #{_currentSnapshotId}" : "") +
+                      (done > 0 ? " · " + LanguageManager.Format("RecycledCount", done) : "") +
+                      (errors.Count > 0 ? LanguageManager.Format("ErrorsSummary", errors.Count, errors[0]) : "");
+    }
 
     private void Grid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {

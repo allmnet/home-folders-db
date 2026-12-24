@@ -193,7 +193,7 @@ public partial class MainWindow : Window
         CbExcludeInUse.IsChecked = cfg.FilterExcludeInUse;
         TbSearch.Text = cfg.FilterSearch;
         _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); ApplyFilters(); };
-        _scanRequestTimer.Tick += (_, _) => UpdateScanRequestBadge();
+        _scanRequestTimer.Tick += (_, _) => { UpdateScanRequestBadge(); RefreshDataIfIdle(); };
         _scanRequestTimer.Start();
         Grid.ItemsSource = _view;
         _ready = true;
@@ -970,9 +970,17 @@ public partial class MainWindow : Window
             L("ResetConfirm"), L("ConfirmTitle"),
             MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (ok != MessageBoxResult.Yes) return;
+        if (_scanning || _deleting) return;
+        BtnResetRequests.IsEnabled = false;
         try
         {
-            using var conn = OpenDb();
+            TbStatus.Text = L("ResettingStatus");
+            Cursor = System.Windows.Input.Cursors.Wait;
+            await System.Windows.Threading.Dispatcher.Yield();
+            string dbPath = _dbPath;
+            await System.Threading.Tasks.Task.Run(() =>
+            {
+            using var conn = new SqliteConnection($"Data Source={dbPath};Mode=ReadWrite;");
             conn.Open();
             using (var pragma = conn.CreateCommand())
             {
@@ -1007,16 +1015,20 @@ public partial class MainWindow : Window
                 pragma.CommandText = "PRAGMA foreign_keys=ON;";
                 pragma.ExecuteNonQuery();
             }
+            });
+            LoadData();
+            TbStatus.Text = L("ResetDone");
+            await RunScanAsync();
         }
         catch (Exception ex)
         {
             TbStatus.Text = ex.Message;
-            return;
         }
-        LoadData();
-        UpdateScanRequestBadge();
-        TbStatus.Text = L("ResetDone");
-        await RunScanAsync();
+        finally
+        {
+            BtnResetRequests.IsEnabled = true;
+            Cursor = System.Windows.Input.Cursors.Arrow;
+        }
     }
 
     // 오래된 파일 목록 창 (개별 파일 추적 결과에서 N일 이상 미접근 파일)
@@ -1025,6 +1037,21 @@ public partial class MainWindow : Window
 
     // 스캔 버튼 상태 (재스캔 요청 건수는 사용자에게 노출하지 않는다)
     private void UpdateScanRequestBadge() { }
+
+    // 수집기가 계속 기록하므로 목록을 주기적으로 다시 불러온다 (선택 폴더는 복원)
+    private void RefreshDataIfIdle()
+    {
+        if (!_ready || _scanning || _deleting) return;
+        if (SettingsPanel.Visibility == Visibility.Visible) return;
+        string? selPath = (Grid.SelectedItem as FolderItem)?.Path;
+        LoadData();
+        if (selPath == null) return;
+        var item = _view.FirstOrDefault(i =>
+            string.Equals(i.Path, selPath, StringComparison.OrdinalIgnoreCase));
+        if (item == null) return;
+        Grid.SelectedItem = item;
+        Grid.ScrollIntoView(item);
+    }
 
     private long MaxScanRequestId()
     {
@@ -1073,6 +1100,7 @@ public partial class MainWindow : Window
             return;
         }
         _scanning = true;
+        if (BtnResetRequests != null) BtnResetRequests.IsEnabled = false;
         long requestUpto = MaxScanRequestId();
         
         TbStatus.Text = L("ScanRunningStatus");
@@ -1117,6 +1145,7 @@ public partial class MainWindow : Window
         finally
         {
             _scanning = false;
+            if (BtnResetRequests != null) BtnResetRequests.IsEnabled = true;
             UpdateScanRequestBadge();
         }
     }

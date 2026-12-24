@@ -470,8 +470,15 @@ public:
         std::sort(folders_.begin(), folders_.end(),
                   [](const FolderRow &a, const FolderRow &b) { return a.path_low.size() > b.path_low.size(); });
         folder_index_.clear();
-        for (size_t i = 0; i < folders_.size(); ++i) folder_index_.emplace(folders_[i].path_low, i);
+        folder_sig_count_ = (long long)folders_.size();
+        folder_sig_max_ = 0;
+        for (size_t i = 0; i < folders_.size(); ++i)
+        {
+            folder_index_.emplace(folders_[i].path_low, i);
+            if (folders_[i].id > folder_sig_max_) folder_sig_max_ = folders_[i].id;
+        }
         last_folder_reload_ = std::chrono::steady_clock::now();
+        last_folder_sig_check_ = last_folder_reload_;
         if (g_verbose) {
             size_t zero = 0;
             for (auto &f : folders_) zero += (f.id == 0);
@@ -480,10 +487,38 @@ public:
         }
     }
 
+    // DB 초기화/재스캔으로 폴더 ID 가 바뀌면 캐시가 옛 ID 를 가리키므로 서명(count/max id)이
+    // 바뀐 경우 즉시 다시 읽고 프로그램/파일 ID 캐시도 함께 비운다.
+    void maybe_reload_folders() {
+        auto now = std::chrono::steady_clock::now();
+        if (!folders_.empty() && now - last_folder_sig_check_ < std::chrono::seconds(5)) return;
+        last_folder_sig_check_ = now;
+        long long cnt = -1, mx = -1;
+        sqlite3_stmt *st = nullptr;
+        if (db_.prepare_v2(db_.db, "SELECT count(*), COALESCE(max(id),0) FROM folders WHERE is_present=1", -1, &st, nullptr) == SQLITE_OK_) {
+            if (db_.step(st) == SQLITE_ROW_) {
+                cnt = db_.column_int64(st, 0);
+                mx = db_.column_int64(st, 1);
+            }
+            db_.finalize(st);
+        }
+        if (cnt < 0) return;
+        if (folders_.empty() || cnt != folder_sig_count_ || mx != folder_sig_max_ ||
+            now - last_folder_reload_ > std::chrono::minutes(10)) {
+            bool ids_changed = !folders_.empty() && mx != folder_sig_max_;
+            reload_folders();
+            if (ids_changed) {
+                program_ids_.clear();
+                file_ids_.clear();
+                attrib_cache_.clear();
+                attrib_fail_.clear();
+            }
+        }
+    }
+
     // 변경된 파일 -> 가장 긴 접두 폴더 (경로에서 위로 올라가며 exact-map 조회: O(깊이))
     const FolderRow *match_folder(const std::wstring &file_low) {
-        auto now = std::chrono::steady_clock::now();
-        if (folders_.empty() || now - last_folder_reload_ > std::chrono::minutes(10)) reload_folders();
+        maybe_reload_folders();
         if (folder_index_.empty()) return nullptr;
         std::wstring p = file_low;
         while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
@@ -795,6 +830,9 @@ private:
     std::mutex reads_mutex_;
     std::set<std::pair<std::wstring, std::wstring>> pending_reads_;
     std::chrono::steady_clock::time_point last_folder_reload_{};
+    std::chrono::steady_clock::time_point last_folder_sig_check_{};
+    long long folder_sig_count_ = -1;
+    long long folder_sig_max_ = -1;
     std::chrono::steady_clock::time_point last_checkpoint_{};
     std::unordered_map<std::string, long long> program_ids_;
     std::unordered_map<std::string, sqlite3_stmt *> stmt_cache_;

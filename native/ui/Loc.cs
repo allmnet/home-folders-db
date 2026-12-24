@@ -65,6 +65,7 @@ public sealed class LanguageManager : INotifyPropertyChanged
     {
         ["Refresh"] = "Refresh",
         ["ResetRequests"] = "Reset",
+        ["ResettingStatus"] = "Resetting database... clearing all records",
         ["ResetConfirm"] = "Reset the whole database? This deletes all scanned folders, usage history, file tracking, snapshots, and recycle history. This cannot be undone.",
         ["ResetDone"] = "Database reset",
         ["NoPendingRequests"] = "Database is already empty",
@@ -253,6 +254,7 @@ public sealed class LanguageManager : INotifyPropertyChanged
     {
         ["Refresh"] = "새로고침",
         ["ResetRequests"] = "초기화",
+        ["ResettingStatus"] = "데이터베이스 초기화 중... 모든 기록을 지우는 중",
         ["ResetConfirm"] = "전체 데이터베이스를 초기화할까요? 스캔된 폴더/프로그램, 사용 기록, 파일 추적, 스냅샷, 휴지통 기록이 모두 삭제됩니다. 되돌릴 수 없습니다.",
         ["ResetDone"] = "데이터베이스를 초기화했습니다",
         ["NoPendingRequests"] = "초기화할 데이터가 없습니다",
@@ -441,6 +443,7 @@ public sealed class LanguageManager : INotifyPropertyChanged
     {
         ["Refresh"] = "更新",
         ["ResetRequests"] = "リセット",
+        ["ResettingStatus"] = "データベースを初期化中... すべての記録をクリア中",
         ["ResetConfirm"] = "データベース全体を初期化しますか？スキャン済みフォルダー、使用履歴、ファイル追跡、スナップショット、ごみ箱履歴がすべて削除されます。元に戻せません。",
         ["ResetDone"] = "データベースを初期化しました",
         ["NoPendingRequests"] = "初期化するデータがありません",
@@ -629,6 +632,7 @@ public sealed class LanguageManager : INotifyPropertyChanged
     {
         ["Refresh"] = "刷新",
         ["ResetRequests"] = "重置",
+        ["ResettingStatus"] = "正在重置数据库... 正在清除所有记录",
         ["ResetConfirm"] = "要重置整个数据库吗？这将删除所有已扫描的文件夹、使用记录、文件跟踪、快照和回收站历史，且无法撤销。",
         ["ResetDone"] = "数据库已重置",
         ["NoPendingRequests"] = "没有可重置的数据",
@@ -817,6 +821,7 @@ public sealed class LanguageManager : INotifyPropertyChanged
     {
         ["Refresh"] = "重新整理",
         ["ResetRequests"] = "重置",
+        ["ResettingStatus"] = "正在重設資料庫... 正在清除所有記錄",
         ["ResetConfirm"] = "要重置整個資料庫嗎？這將刪除所有已掃描的資料夾、使用記錄、檔案追蹤、快照和資源回收筒歷史，且無法復原。",
         ["ResetDone"] = "資料庫已重置",
         ["NoPendingRequests"] = "沒有可重置的資料",
@@ -1005,6 +1010,7 @@ public sealed class LanguageManager : INotifyPropertyChanged
     {
         ["Refresh"] = "Actualizar",
         ["ResetRequests"] = "Restablecer",
+        ["ResettingStatus"] = "Restableciendo la base de datos... borrando todos los registros",
         ["ResetConfirm"] = "¿Restablecer toda la base de datos? Esto eliminará carpetas, historial de uso, seguimiento de archivos, instantáneas e historial de papelera. No se puede deshacer.",
         ["ResetDone"] = "Base de datos restablecida",
         ["NoPendingRequests"] = "No hay datos para restablecer",
@@ -1193,6 +1199,7 @@ public sealed class LanguageManager : INotifyPropertyChanged
     {
         ["Refresh"] = "Aktualisieren",
         ["ResetRequests"] = "Zurücksetzen",
+        ["ResettingStatus"] = "Datenbank wird zurückgesetzt... alle Einträge werden gelöscht",
         ["ResetConfirm"] = "Die gesamte Datenbank zurücksetzen? Dadurch werden gescannte Ordner, Nutzungsverlauf, Dateiverfolgung, Snapshots und Papierkorbverlauf gelöscht. Dies kann nicht rückgängig gemacht werden.",
         ["ResetDone"] = "Datenbank zurückgesetzt",
         ["NoPendingRequests"] = "Keine Daten zum Zurücksetzen",
@@ -1381,6 +1388,7 @@ public sealed class LanguageManager : INotifyPropertyChanged
     {
         ["Refresh"] = "Actualiser",
         ["ResetRequests"] = "Réinitialiser",
+        ["ResettingStatus"] = "Réinitialisation de la base de données... suppression de tous les enregistrements",
         ["ResetConfirm"] = "Réinitialiser toute la base de données ? Cela supprimera les dossiers analysés, l’historique d’utilisation, le suivi des fichiers, les instantanés et l’historique de la corbeille. Cette action est irréversible.",
         ["ResetDone"] = "Base de données réinitialisée",
         ["NoPendingRequests"] = "Aucune donnée à réinitialiser",

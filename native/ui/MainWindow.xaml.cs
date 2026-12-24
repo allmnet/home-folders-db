@@ -202,6 +202,7 @@ public partial class MainWindow : Window
         UpdateScanRequestBadge();
         InitTray();
         EnsureCollectorRunning();
+        if (_all.Count == 0) _ = RunScanAsync();
     }
 
     // 언어 변경: 즉시 적용하고 설정에 저장한 뒤 동적 문구를 다시 그린다
@@ -901,7 +902,7 @@ public partial class MainWindow : Window
     }
 
     // 전체 데이터베이스 초기화 (스캔/사용 기록/파일 추적/스냅샷/휴지통 기록)
-    private void ResetRequests_Click(object sender, RoutedEventArgs e)
+    private async void ResetRequests_Click(object sender, RoutedEventArgs e)
     {
         var cfg = AppConfig.Load();
         _dbPath = File.Exists(cfg.DbPath) ? cfg.DbPath : FindDb();
@@ -955,6 +956,7 @@ public partial class MainWindow : Window
         LoadData();
         UpdateScanRequestBadge();
         TbStatus.Text = L("ResetDone");
+        await RunScanAsync();
     }
 
     // 오래된 파일 목록 창 (개별 파일 추적 결과에서 N일 이상 미접근 파일)
@@ -962,12 +964,7 @@ public partial class MainWindow : Window
         new StaleFilesWindow(_dbPath) { Owner = this }.Show();
 
     // 스캔 버튼 상태 (재스캔 요청 건수는 사용자에게 노출하지 않는다)
-    private void UpdateScanRequestBadge()
-    {
-        if (_scanning) return;
-        BtnScan.Content = L("ScanNow");
-        BtnScan.ToolTip = L("ScanTooltipRun");
-    }
+    private void UpdateScanRequestBadge() { }
 
     private long MaxScanRequestId()
     {
@@ -1017,8 +1014,7 @@ public partial class MainWindow : Window
         }
         _scanning = true;
         long requestUpto = MaxScanRequestId();
-        BtnScan.IsEnabled = false;
-        BtnScan.Content = L("ScanningDots");
+        
         TbStatus.Text = L("ScanRunningStatus");
         try
         {
@@ -1061,7 +1057,6 @@ public partial class MainWindow : Window
         finally
         {
             _scanning = false;
-            BtnScan.IsEnabled = true;
             UpdateScanRequestBadge();
         }
     }

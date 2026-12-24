@@ -69,14 +69,19 @@ public partial class StaleFilesWindow : Window
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
+                string mtimeText = FmtAge(r.IsDBNull(4) ? null : r.GetString(4));
+                // 사용 기록이 없으면 수정 시각을 활동으로 가장하지 않고 구분해서 표시한다
+                string activityText = r.IsDBNull(5)
+                    ? LanguageManager.Get("NoObservation")
+                    : FmtAge(r.GetString(5));
                 items.Add(new StaleFileItem
                 {
                     FileId = r.GetInt64(0),
                     Path = r.GetString(1),
                     Name = r.GetString(2),
                     SizeBytes = r.GetInt64(3),
-                    Mtime = FmtAge(r.IsDBNull(4) ? null : r.GetString(4)),
-                    LastActivity = FmtAge(r.IsDBNull(8) ? null : r.GetString(8)),
+                    Mtime = mtimeText,
+                    LastActivity = activityText,
                     UsedBy = r.IsDBNull(7) ? "" : r.GetString(7),
                     Hits = r.IsDBNull(6) ? "" : r.GetInt64(6).ToString(),
                 });

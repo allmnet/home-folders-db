@@ -672,7 +672,8 @@ Json q_stale_files(Sqlite &db, int days, double min_mb, int limit) {
             " (SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id) AS last_used_at,"
             " (SELECT sum(u.hits) FROM program_file_usage u WHERE u.file_id=fi.id) AS hits,"
             " (SELECT group_concat(p.name, ', ') FROM program_file_usage u JOIN programs p ON p.id=u.program_id WHERE u.file_id=fi.id) AS used_by,"
-            " COALESCE((SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id), fi.mtime) AS last_activity_at"
+            " COALESCE((SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id), fi.mtime) AS last_activity_at,"
+            " CASE WHEN (SELECT max(COALESCE(u.last_seen_at, u.first_seen_at)) FROM program_file_usage u WHERE u.file_id=fi.id) IS NOT NULL THEN 1 ELSE 0 END AS has_observation"
             " FROM files fi WHERE fi.is_present=1"
             ") WHERE julianday(last_activity_at) < julianday('now', ?)";
         if (min_mb > 0) sql += " AND size_bytes >= ?";

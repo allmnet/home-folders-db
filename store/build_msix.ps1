@@ -44,11 +44,13 @@ Remove-Item $layout -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $layout | Out-Null
 
 Write-Host "publish: $layout"
-& dotnet publish $ui -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o $layout
+& dotnet publish $ui -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false `
+    -p:SatelliteResourceLanguages="en%3Bko%3Bja%3Bzh-Hans%3Bzh-Hant%3Bes%3Bde%3Bfr" -o $layout
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 
 New-Item -ItemType Directory -Force (Join-Path $layout "Assets") | Out-Null
 Copy-Item (Join-Path $ui "Assets\*") (Join-Path $layout "Assets") -Force
+Remove-Item (Join-Path $layout "*.pdb") -Force -ErrorAction SilentlyContinue
 
 # UI 의 "지금 스캔"이 쓰는 home-db.exe 를 패키지에 포함한다
 if (-not $HomeDb) { $HomeDb = Join-Path $repo "native\db\build\Release\home-db.exe" }

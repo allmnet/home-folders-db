@@ -75,7 +75,8 @@ foreach ($f in @($dbExe, $usageExe)) {
 Remove-Item (Join-Path $PSScriptRoot "stage") -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stageApp | Out-Null
 Write-Host "publish UI -> $stageApp"
-& dotnet publish (Join-Path $repo "native\ui") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o $stageApp
+& dotnet publish (Join-Path $repo "native\ui") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false `
+    -p:SatelliteResourceLanguages="en%3Bko%3Bja%3Bzh-Hans%3Bzh-Hant%3Bes%3Bde%3Bfr" -o $stageApp
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 
 Copy-Item $dbExe $stageApp -Force
@@ -86,6 +87,7 @@ $localMap = Join-Path $repo "known_mappings_local.json"
 if (Test-Path $localMap) { Copy-Item $localMap $stageApp -Force }
 Copy-Item (Join-Path $repo "native\core\install_service.ps1") $stageApp -Force
 Copy-Item (Join-Path $repo "native\core\uninstall_service.ps1") $stageApp -Force
+Remove-Item (Join-Path $stageApp "*.pdb") -Force -ErrorAction SilentlyContinue
 
 # 3) 내부 PE 서명 (스토어 EXE/MSI 제출 요건: 신뢰 CA 체인의 인증서로 설치본+내부 PE 서명)
 if ($SignCert) {

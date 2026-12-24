@@ -26,6 +26,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 SetupLogging=yes
+CloseApplications=yes
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
@@ -57,3 +58,24 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\uninstall_service.ps1"""; WorkingDir: "{app}"; Flags: runhidden waituntilidle; RunOnceId: "RemoveService"
+
+[Code]
+procedure StopCollectorService;
+var
+  ResultCode: Integer;
+begin
+  // 실행 중인 서비스가 설치 디렉터리의 home-usage.exe 를 잠그므로 파일 교체 전에 먼저 멈춘다
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop home-usage', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopCollectorService;
+  Result := '';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    StopCollectorService;
+end;

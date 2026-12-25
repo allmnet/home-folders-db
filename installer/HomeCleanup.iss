@@ -74,6 +74,45 @@ begin
   Result := '';
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  IniPath: String;
+  Lang: String;
+  Lines: TArrayOfString;
+  Found: Boolean;
+  I: Integer;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  // 설치 마법사에서 고른 언어를 프로그램 기본 언어로 저장한다 (기존 ui_language 설정은 보존)
+  if CompareText(ActiveLanguage, 'korean') = 0 then
+    Lang := 'ko'
+  else
+    Lang := 'en';
+  IniPath := ExpandConstant('{userappdata}\home-folders-db\home-usage.ini');
+  Found := False;
+  if LoadStringsFromFile(IniPath, Lines) then
+  begin
+    for I := 0 to GetArrayLength(Lines) - 1 do
+    begin
+      if CompareText(Copy(Lines[I], 1, 12), 'ui_language=') = 0 then
+      begin
+        Found := True;
+        Break;
+      end;
+    end;
+    if Found then Exit;
+    SetArrayLength(Lines, GetArrayLength(Lines) + 1);
+    Lines[GetArrayLength(Lines) - 1] := 'ui_language=' + Lang;
+  end
+  else
+  begin
+    SetArrayLength(Lines, 1);
+    Lines[0] := 'ui_language=' + Lang;
+  end;
+  ForceDirectories(ExtractFileDir(IniPath));
+  SaveStringsToFile(IniPath, Lines, False);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then

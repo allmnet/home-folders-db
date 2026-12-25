@@ -59,6 +59,7 @@
                 <TextBox x:Name="TbSearch" Width="240" VerticalContentAlignment="Center" TextChanged="Search_TextChanged"/>
             </StackPanel>
             <Button Content="{local:Loc Settings}" Width="80" Height="28" Margin="0,0,0,8" Click="ToggleSettings_Click"/>
+            <TextBlock x:Name="TbMainServiceState" VerticalAlignment="Center" Margin="10,0,0,8" FontSize="12"/>
         </WrapPanel>
 
         <!-- 설정 패널 -->

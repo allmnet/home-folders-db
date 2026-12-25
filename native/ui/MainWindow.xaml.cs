@@ -193,13 +193,14 @@ public partial class MainWindow : Window
         CbExcludeInUse.IsChecked = cfg.FilterExcludeInUse;
         TbSearch.Text = cfg.FilterSearch;
         _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); ApplyFilters(); };
-        _scanRequestTimer.Tick += (_, _) => UpdateScanRequestBadge();
+        _scanRequestTimer.Tick += (_, _) => { UpdateScanRequestBadge(); RefreshServiceUi(); };
         _scanRequestTimer.Start();
         Grid.ItemsSource = _view;
         _ready = true;
         LoadData();
         TbDetails.Text = L("DetailsHint");
         UpdateScanRequestBadge();
+        RefreshServiceUi();
         InitTray();
         EnsureCollectorRunning();
         if (_all.Count == 0) _ = RunScanAsync();
@@ -334,6 +335,14 @@ public partial class MainWindow : Window
         bool installed = ServiceControl.Exists();
         bool running = installed && ServiceControl.IsRunning();
         TbServiceState.Text = installed ? (running ? L("SvcRunning") : L("SvcStopped")) : L("SvcNotInstalled");
+        if (TbMainServiceState != null)
+        {
+            TbMainServiceState.Text = (running ? "● " : "○ ") +
+                (installed ? (running ? L("SvcRunning") : L("SvcStopped")) : L("SvcNotInstalled"));
+            TbMainServiceState.Foreground = new System.Windows.Media.SolidColorBrush(
+                running ? System.Windows.Media.Color.FromRgb(0x1B, 0x7A, 0x2E)
+                        : System.Windows.Media.Color.FromRgb(0x77, 0x77, 0x77));
+        }
         if (BtnSvcStart != null) BtnSvcStart.IsEnabled = installed && !running;
         if (BtnSvcStop != null) BtnSvcStop.IsEnabled = installed && running;
     }
@@ -410,6 +419,7 @@ public partial class MainWindow : Window
         Show();
         WindowState = WindowState.Normal;
         Activate();
+        RefreshServiceUi();
     }
 
     private void OpenDeletedWindow() => new DeletedWindow(_dbPath).Show();
